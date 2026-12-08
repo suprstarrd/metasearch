@@ -16,6 +16,212 @@
     return "#";
   };
 
+  const analyzeImage = (pick) =>
+    new Promise((resolve) => {
+      const im = new Image();
+      im.crossOrigin = "anonymous";
+      im.onerror = () => resolve({ ...pick, broken: true });
+      im.onload = () => {
+        const nw = im.naturalWidth, nh = im.naturalHeight;
+        if (!nw || !nh) return resolve({ ...pick, broken: true });
+        pick = { ...pick, naturalW: nw, naturalH: nh };
+
+        try {
+          const SCAN = 200;
+          const sx = Math.min(SCAN / nw, SCAN / nh, 1);
+          const sw = Math.max(1, Math.round(nw * sx));
+          const sh = Math.max(1, Math.round(nh * sx));
+          const c = document.createElement("canvas");
+          c.width = sw;
+          c.height = sh;
+          const ctx = c.getContext("2d");
+          ctx.drawImage(im, 0, 0, sw, sh);
+          const { data } = ctx.getImageData(0, 0, sw, sh);
+
+          let oMinX = sw, oMaxX = -1, oMinY = sh, oMaxY = -1;
+          let cMinX = sw, cMaxX = -1, cMinY = sh, cMaxY = -1;
+          let opaque = 0, dark = 0;
+          for (let y = 0; y < sh; y++) {
+            for (let x = 0; x < sw; x++) {
+              const i = (y * sw + x) * 4;
+              const a = data[i + 3];
+              if (a < 64) continue;
+              opaque++;
+              if (x < oMinX) oMinX = x;
+              if (x > oMaxX) oMaxX = x;
+              if (y < oMinY) oMinY = y;
+              if (y > oMaxY) oMaxY = y;
+              const r = data[i], g = data[i + 1], b = data[i + 2];
+              const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+              if (lum < 70) dark++;
+              if (r < 235 || g < 235 || b < 235) {
+                if (x < cMinX) cMinX = x;
+                if (x > cMaxX) cMaxX = x;
+                if (y < cMinY) cMinY = y;
+                if (y > cMaxY) cMaxY = y;
+              }
+            }
+          }
+
+          if (oMaxX < 0) return resolve({ ...pick, broken: true });
+
+          const opaqueArea = (oMaxX - oMinX + 1) * (oMaxY - oMinY + 1);
+          const opaqueFillsImage = opaqueArea > sw * sh * 0.85;
+          const hasContent = cMaxX >= 0;
+          const contentArea = hasContent
+            ? (cMaxX - cMinX + 1) * (cMaxY - cMinY + 1)
+            : opaqueArea;
+          const hasWhiteBg =
+            opaqueFillsImage &&
+            hasContent &&
+            contentArea < opaqueArea * 0.7;
+
+          const cropBbox = hasWhiteBg
+            ? { L: cMinX, R: cMaxX, T: cMinY, B: cMaxY }
+            : { L: oMinX, R: oMaxX, T: oMinY, B: oMaxY };
+
+          const transMarginX = oMinX + (sw - 1 - oMaxX);
+          const transMarginY = oMinY + (sh - 1 - oMaxY);
+          const hasTransMargin = transMarginX > sw * 0.05 || transMarginY > sh * 0.05;
+          const shouldCrop = hasTransMargin || hasWhiteBg;
+
+          const darkRatio = opaque ? dark / opaque : 0;
+          const needsBackdrop = pick.contain && darkRatio > 0.6;
+
+          resolve({
+            ...pick,
+            broken: false,
+            hasWhiteBg,
+            needsBackdrop,
+            crop: shouldCrop
+              ? {
+                  L: cropBbox.L,
+                  T: cropBbox.T,
+                  W: cropBbox.R - cropBbox.L + 1,
+                  H: cropBbox.B - cropBbox.T + 1,
+                  imgW: sw,
+                  imgH: sh,
+                }
+              : null,
+          });
+        } catch {
+          resolve({ ...pick, broken: false, hasWhiteBg: false, needsBackdrop: false, crop: null });
+        }
+      };
+      im.src = pick.src;
+    });
+
+  const renderInfoboxImagesAsync = async (rawImages, box, header) => {
+    const picks = pickInfoboxImages(rawImages);
+    if (!picks.length) return;
+
+    const analyzed = await Promise.all(picks.map(analyzeImage));
+    const valid = analyzed.filter((a) => !a.broken);
+    if (!valid.length) return;
+
+    const noWhiteBg = valid.filter((a) => !a.hasWhiteBg);
+    const final = noWhiteBg.length ? noWhiteBg : valid;
+    if (!final.length) return;
+
+    const allLogos = final.every((a) => a.contain);
+    const useGallery = !allLogos && final.length >= 3;
+    const display = useGallery ? final.slice(0, 5) : final.slice(0, 2);
+
+    const container = document.createElement("div");
+    container.className = useGallery
+      ? "infobox-gallery"
+      : `infobox-header-right count-${display.length}`;
+
+    for (const a of display) {
+      const wrap = document.createElement("div");
+      wrap.className = useGallery ? "infobox-gallery-item" : "infobox-img-wrap";
+      if (a.needsBackdrop) wrap.classList.add("needs-backdrop");
+
+      const img = document.createElement("img");
+      img.crossOrigin = "anonymous";
+      img.src = a.src;
+      img.className = `infobox-img${a.contain ? " contain" : ""}`;
+      img.alt = "";
+      img.loading = "lazy";
+      img.onerror = () => wrap.remove();
+
+      const isCount1 = !useGallery && display.length === 1;
+      const visibleW = a.crop ? a.crop.W : a.naturalW;
+      const visibleH = a.crop ? a.crop.H : a.naturalH;
+      const visibleAspect = visibleW && visibleH ? visibleW / visibleH : 1;
+      const useNarrow = isCount1 && visibleAspect < 0.85;
+
+      if (useNarrow) {
+        wrap.classList.add("narrow");
+        wrap.style.setProperty("--aspect", visibleAspect.toFixed(4));
+      }
+
+      if (a.crop) {
+        wrap.classList.add("cropped");
+        if (useNarrow) {
+          const w = (a.crop.imgW / a.crop.W) * 100;
+          const h = (a.crop.imgH / a.crop.H) * 100;
+          const x = (-a.crop.L / a.crop.W) * 100;
+          const y = (-a.crop.T / a.crop.H) * 100;
+          img.style.setProperty("--w", `${w.toFixed(2)}%`);
+          img.style.setProperty("--h", `${h.toFixed(2)}%`);
+          img.style.setProperty("--x", `${x.toFixed(2)}%`);
+          img.style.setProperty("--y", `${y.toFixed(2)}%`);
+        } else {
+          const ratio = Math.max(a.crop.W, a.crop.H);
+          const w = (a.crop.imgW / ratio) * 100;
+          const h = (a.crop.imgH / ratio) * 100;
+          const x = (0.5 - (a.crop.L + a.crop.W / 2) / ratio) * 100;
+          const y = (0.5 - (a.crop.T + a.crop.H / 2) / ratio) * 100;
+          img.style.setProperty("--w", `${w.toFixed(2)}%`);
+          img.style.setProperty("--h", `${h.toFixed(2)}%`);
+          img.style.setProperty("--x", `${x.toFixed(2)}%`);
+          img.style.setProperty("--y", `${y.toFixed(2)}%`);
+        }
+      }
+
+      wrap.append(img);
+      container.append(wrap);
+    }
+
+    if (useGallery) {
+      box.prepend(container);
+    } else {
+      header.append(container);
+    }
+  };
+
+  const pickInfoboxImages = (raw) => {
+    if (!raw?.length) return [];
+
+    const all = raw
+      .map((img) => {
+        let src = img?.src || img?.original || (typeof img === "string" ? img : "");
+        if (src?.startsWith?.("//")) src = `https:${src}`;
+        if (!src) return null;
+        const safe = safeUrl(src);
+        if (safe === "#") return null;
+        return { src: safe, isLogo: !!img?.logo };
+      })
+      .filter(Boolean);
+
+    const seen = new Set();
+    const unique = all.filter((i) => {
+      if (seen.has(i.src)) return false;
+      seen.add(i.src);
+      return true;
+    });
+
+    const photos = unique.filter((i) => !i.isLogo);
+    const pool = photos.length ? photos : unique;
+    const onlyLogos = !photos.length;
+
+    return pool.slice(0, 5).map((i) => ({
+      src: i.src,
+      contain: onlyLogos && i.isLogo,
+    }));
+  };
+
   const renderWebResult = (r) => {
     const favicon = r.meta_url?.favicon || r.profile?.img || "";
     const siteName = r.profile?.name || r.meta_url?.hostname || "";
@@ -176,7 +382,7 @@
           const videoId = videoIdMatch[1];
           const iframe = document.createElement("iframe");
           iframe.style.cssText = `width:100%;aspect-ratio:16/9;border-radius:6px;border:1px solid rgb(49, 50, 68);background-color:black;`;
-          iframe.src = `https://www.youtube-nocookie.com/embed/${videoId}`;
+          iframe.src = `https://www.youtube-nocookie.com/embed/${videoId}?enablejsapi=1`;
           iframe.allow = "encrypted-media";
           iframe.loading = "lazy";
           iframe.referrerpolicy = "strict-origin-when-cross-origin";
@@ -185,6 +391,122 @@
           document.querySelector("#results-all").append(iframe);
 
           article.classList.add("youtube-featured");
+
+          iframe.addEventListener("load", () => {
+            const handshake = JSON.stringify({ event: "listening", id: videoId, channel: "widget" });
+            const subscribe = JSON.stringify({ event: "command", func: "addEventListener", args: ["onError"], id: videoId, channel: "widget" });
+            iframe.contentWindow?.postMessage(handshake, "*");
+            iframe.contentWindow?.postMessage(subscribe, "*");
+          });
+
+          const onErrorMessage = (e) => {
+            if (e.source !== iframe.contentWindow) return;
+            let data;
+            try { data = typeof e.data === "string" ? JSON.parse(e.data) : e.data; } catch { return; }
+            if (data?.event !== "onError") return;
+            if (![100, 101, 150, 153].includes(data.info)) return;
+
+            window.removeEventListener("message", onErrorMessage);
+
+            const fallback = document.createElement("a");
+            fallback.href = `https://www.youtube.com/watch?v=${videoId}`;
+            fallback.target = "_blank";
+            fallback.rel = "noopener";
+            fallback.style.cssText = `position:relative;display:block;width:100%;aspect-ratio:16/9;border-radius:6px;border:1px solid rgb(49, 50, 68);background:#000 center/cover no-repeat;overflow:hidden;`;
+            fallback.innerHTML = `<div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;"><svg fill="#fff" height="80px" viewBox="0 0 24 24" width="80px"><path d="M21.58 7.19c-.23-.86-.91-1.54-1.77-1.77C18.25 5 12 5 12 5s-6.25 0-7.81.42c-.86.23-1.54.91-1.77 1.77C2 8.75 2 12 2 12s0 3.25.42 4.81c.23.86.91 1.54 1.77 1.77C5.75 19 12 19 12 19s6.25 0 7.81-.42c.86-.23 1.54-.91 1.77-1.77C22 15.25 22 12 22 12s0-3.25-.42-4.81zM10 15V9l5.2 3-5.2 3z"></path></svg></div>`;
+
+            const probe = new Image();
+            probe.onload = () => {
+              fallback.style.backgroundImage = probe.naturalWidth > 120
+                ? `url(${probe.src})`
+                : `url(https://i.ytimg.com/vi/${videoId}/hqdefault.jpg)`;
+            };
+            probe.onerror = () => {
+              fallback.style.backgroundImage = `url(https://i.ytimg.com/vi/${videoId}/hqdefault.jpg)`;
+            };
+            probe.src = `https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`;
+
+            iframe.replaceWith(fallback);
+          };
+          window.addEventListener("message", onErrorMessage);
+        }
+      }
+
+      if (sourceHost === "polymarket.com" || sourceHost.endsWith(".polymarket.com")) {
+        const eventMatch = url.match(/\/event\/([^/?]+)/);
+        if (eventMatch) {
+          const eventSlug = eventMatch[1];
+          const iframe = document.createElement("iframe");
+          iframe.style.cssText = `width:100%;aspect-ratio:730/300;border-radius:1rem;`;
+          iframe.title = "polymarket-market-iframe";
+          iframe.src = `https://embed.polymarket.com/market?event=${eventSlug}&rotate=true&theme=dark&liveactivity=true&buttons=false&border=true&width=730&height=300`;
+          iframe.width = "730";
+          iframe.height = "300";
+          iframe.frameBorder = "0";
+          iframe.loading = "lazy";
+          document.querySelector("#results-all").append(iframe);
+          article.classList.add("youtube-featured");
+        }
+      }
+
+      if (
+        ["whatismyipaddress.com","whatismyip.com","showmyip.com"].includes(sourceHost) &&
+        (u.pathname === "/" || u.pathname === "")
+      ) {
+        const ipFrame = document.createElement("div");
+        ipFrame.style.cssText = `width: 100%;border: 1px solid var(--surface0);border-radius: 8px;margin-bottom: 8px;padding: 16px;`;
+        ipFrame.innerHTML = `<p style="margin-top: 0px;color: var(--subtext);margin-bottom: 10px;">your ip is:</p><p class="ip" style="font-size: 21px;margin: 0px;font-variant-numeric: tabular-nums lining-nums;font-weight: 500;">...</p><p style="margin: 0px;margin-top: 6px;font-size: 15px;color: var(--subtext);display: flex;align-items: center;gap: 6px;" class="ipdata">loading data...</p>`;
+
+        (async () => {
+          const ip = await (await fetch("https://api.country.is/?fields=city,continent,subdivision,postal,location,asn")).json();
+
+          ipFrame.querySelector(".ip").innerText = ip.ip;
+          ipFrame.querySelector(".ipdata").innerHTML = `<img src="https://tiagozip.github.io/asn-data/logos/${ip.asn.number}.png" alt="Organization icon" style="width: 20px;height: 20px;border-radius: 4px;"> ${ip.asn.organization} (as${ip.asn.number}) // ${ip.city}, ${ip.country}`;
+        })();
+
+        document.querySelector("#results-all").append(ipFrame);
+      }
+      
+      if (sourceHost === "spotify.com" || sourceHost.endsWith(".spotify.com")) {
+        const spotifyMatch = url.match(/\/(track|album|playlist|episode)\/([a-zA-Z0-9]+)/);
+        if (spotifyMatch) {
+          const [, type, id] = spotifyMatch;
+          const iframe = document.createElement("iframe");
+          iframe.style.cssText = `width:100%;aspect-ratio:560/332;border-radius:.75rem;border:1px solid rgb(49, 50, 68);`;
+          iframe.src = `https://open.spotify.com/embed/${type}/${id}?utm_source=metasearch`;
+          iframe.allow = "autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture";
+          iframe.loading = "lazy";
+          document.querySelector("#results-all").append(iframe);
+          article.classList.add("spotify-featured");
+        }
+      }
+      
+      if (sourceHost === "codepen.io") {
+        const codepenMatch = url.match(/codepen\.io\/([^\/]+)\/pen\/([^/?]+)/);
+        if (codepenMatch) {
+          const [, username, penId] = codepenMatch;
+          const iframe = document.createElement("iframe");
+          iframe.style.cssText = `width:100%;aspect-ratio:560/300;border-radius:6px;border:1px solid rgb(49, 50, 68);`;
+          iframe.src = `https://codepen.io/${username}/embed/preview/${penId}?default-tabs=result&height=520`;
+          iframe.allow = "accelerometer; camera; encrypted-media; geolocation; gyroscope; microphone";
+          iframe.loading = "lazy";
+          iframe.title = "CodePen Embed";
+          document.querySelector("#results-all").append(iframe);
+          article.classList.add("codepen-featured");
+        }
+      }
+      
+      if (sourceHost === "music.apple.com" || sourceHost.endsWith(".music.apple.com")) {
+        const appleMatch = url.match(/\/(album|playlist|song)\/([^?]+)/);
+        if (appleMatch) {
+          const fullPath = url.split("music.apple.com")[1];
+          const iframe = document.createElement("iframe");
+          iframe.style.cssText = `width:100%;height:450px;border-radius:6px;border:1px solid rgb(49, 50, 68);`;
+          iframe.src = `https://embed.music.apple.com${fullPath}`;
+          iframe.allow = "autoplay; encrypted-media";
+          iframe.loading = "lazy";
+          document.querySelector("#results-all").append(iframe);
+          article.classList.add("apple-music-featured");
         }
       }
     }
@@ -468,16 +790,6 @@
     const longDesc = info.long_desc || "";
     const profiles = info.profiles || [];
 
-    const thumbs = info.images
-      ? info.images
-          .slice(0, 3)
-          .map((img) => {
-            let src = img?.src || img?.original || img || "";
-            if (src?.startsWith?.("//")) src = `https:${src}`;
-            return src ? safeUrl(src) : "";
-          })
-          .filter(Boolean)
-      : [];
 
     const box = document.createElement("div");
     box.className = "infobox";
@@ -526,20 +838,7 @@
 
     header.append(headerLeft);
 
-    if (thumbs.length) {
-      const headerRight = document.createElement("div");
-      headerRight.className = "infobox-header-right";
-      for (const src of thumbs) {
-        const img = document.createElement("img");
-        img.src = src;
-        img.className = "infobox-img";
-        img.alt = "";
-        img.loading = "lazy";
-        img.onerror = () => img.remove();
-        headerRight.append(img);
-      }
-      header.append(headerRight);
-    }
+    renderInfoboxImagesAsync(info.images, box, header);
 
     box.append(header);
 
@@ -622,7 +921,8 @@
       }, 1);
     }
 
-    if (info.attributes?.length) {
+    const hasAttrs = info.attributes?.length;
+    if (hasAttrs || profiles.length) {
       const attrsContainer = document.createElement("div");
       attrsContainer.className = "infobox-attrs-container";
 
@@ -630,33 +930,75 @@
       dl.className = "infobox-attrs";
 
       const VISIBLE_COUNT = 6;
-      const hasHidden = info.attributes.length > VISIBLE_COUNT;
+      const hasHidden = hasAttrs && info.attributes.length > VISIBLE_COUNT;
 
-      for (let i = 0; i < info.attributes.length; i++) {
-        const attr = info.attributes[i];
-        if (Array.isArray(attr) && attr.length >= 2) {
-          const isHeader = attr[0]?.includes("<strong>");
-          if (isHeader) {
-            const dt = document.createElement("dt");
-            dt.className = "infobox-attr-header";
-            dt.innerHTML = attr[0];
-            if (i >= VISIBLE_COUNT) dt.classList.add("hidden");
-            dl.append(dt);
-          } else if (attr[1] !== null) {
-            const row = document.createElement("div");
-            row.className = "infobox-attr-row";
-            if (i >= VISIBLE_COUNT) row.classList.add("hidden");
+      if (hasAttrs) {
+        for (let i = 0; i < info.attributes.length; i++) {
+          const attr = info.attributes[i];
+          if (Array.isArray(attr) && attr.length >= 2) {
+            const isHeader = attr[0]?.includes("<strong>");
+            if (isHeader) {
+              const dt = document.createElement("dt");
+              dt.className = "infobox-attr-header";
+              dt.innerHTML = attr[0];
+              if (i >= VISIBLE_COUNT) dt.classList.add("hidden");
+              dl.append(dt);
+            } else if (attr[1] !== null) {
+              const row = document.createElement("div");
+              row.className = "infobox-attr-row";
+              if (i >= VISIBLE_COUNT) row.classList.add("hidden");
 
-            const dt = document.createElement("dt");
-            dt.textContent = attr[0];
-            const dd = document.createElement("dd");
-            dd.innerHTML = attr[1];
-            row.append(dt, dd);
-            dl.append(row);
+              const dt = document.createElement("dt");
+              dt.textContent = attr[0];
+              const dd = document.createElement("dd");
+              const val = String(attr[1]).trim();
+              if (/^https?:\/\/\S+$/.test(val)) {
+                const img = document.createElement("img");
+                img.src = safeUrl(val);
+                img.alt = attr[0] || "";
+                img.className = "infobox-attr-img";
+                img.loading = "lazy";
+                img.onerror = () => {
+                  dd.textContent = val;
+                };
+                dd.append(img);
+              } else {
+                dd.innerHTML = attr[1];
+              }
+              row.append(dt, dd);
+              dl.append(row);
+            }
           }
         }
       }
-      attrsContainer.append(dl);
+
+      if (profiles.length) {
+        const profilesSection = document.createElement("div");
+        profilesSection.className = "infobox-profiles";
+        if (hasHidden) profilesSection.classList.add("hidden");
+
+        for (const profile of profiles) {
+          const link = document.createElement("a");
+          link.className = "infobox-profile";
+          link.href = profile.url;
+          link.target = "_blank";
+          link.rel = "noopener";
+
+          if (profile.img) {
+            const img = document.createElement("img");
+            img.src = safeUrl(profile.img);
+            img.alt = profile.name || profile.long_name || "";
+            img.className = "infobox-profile-icon";
+            img.title = profile.name || profile.long_name || "";
+            img.loading = "lazy";
+            img.onerror = () => img.remove();
+            link.append(img);
+          }
+
+          profilesSection.append(link);
+        }
+        dl.append(profilesSection);
+      }
 
       if (hasHidden) {
         const toggleBtn = document.createElement("button");
@@ -666,37 +1008,11 @@
           const isExpanded = attrsContainer.classList.toggle("expanded");
           toggleBtn.textContent = isExpanded ? "show less" : "show more";
         };
-        attrsContainer.append(toggleBtn);
+        dl.append(toggleBtn);
       }
 
+      attrsContainer.append(dl);
       box.append(attrsContainer);
-    }
-
-    if (profiles.length) {
-      const profilesSection = document.createElement("div");
-      profilesSection.className = "infobox-profiles";
-
-      for (const profile of profiles) {
-        const link = document.createElement("a");
-        link.className = "infobox-profile";
-        link.href = profile.url;
-        link.target = "_blank";
-        link.rel = "noopener";
-
-        if (profile.img) {
-          const img = document.createElement("img");
-          img.src = safeUrl(profile.img);
-          img.alt = profile.name || profile.long_name || "";
-          img.className = "infobox-profile-icon";
-          img.title = profile.name || profile.long_name || "";
-          img.loading = "lazy";
-          img.onerror = () => img.remove();
-          link.append(img);
-        }
-
-        profilesSection.append(link);
-      }
-      box.append(profilesSection);
     }
 
     return box;
@@ -746,6 +1062,40 @@
     };
   };
 
+  const COPY_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 9.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z"/><path d="M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1"/></svg>`;
+  const CHECK_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5l10 -10"/></svg>`;
+
+  const richCopyBtn = (getText, title = "copy") => {
+    const btn = document.createElement("button");
+    btn.className = "rich-copy-btn";
+    btn.title = title;
+    btn.innerHTML = COPY_SVG;
+    btn.onclick = () => {
+      navigator.clipboard?.writeText(getText());
+      btn.innerHTML = CHECK_SVG;
+      btn.classList.add("copied");
+      setTimeout(() => {
+        btn.innerHTML = COPY_SVG;
+        btn.classList.remove("copied");
+      }, 1400);
+    };
+    return btn;
+  };
+
+  const weatherIcon = (main) => {
+    const m = (main || "").toLowerCase();
+    if (m.includes("thunder")) return "⛈️";
+    if (m.includes("drizzle")) return "🌦️";
+    if (m.includes("rain")) return "🌧️";
+    if (m.includes("snow") || m.includes("sleet")) return "🌨️";
+    if (m.includes("clear") || m.includes("sun")) return "☀️";
+    if (m.includes("cloud")) return "☁️";
+    if (m.includes("mist") || m.includes("fog") || m.includes("haze") || m.includes("smoke"))
+      return "🌫️";
+    if (m.includes("wind")) return "💨";
+    return "🌡️";
+  };
+
   const renderRichResults = (rich) => {
     if (!rich?.length) return null;
     const frag = document.createDocumentFragment();
@@ -762,7 +1112,7 @@
         const answer = document.createElement("div");
         answer.className = "rich-calc-answer";
         answer.textContent = `= ${item.calculator.answer}`;
-        section.append(expr, answer);
+        section.append(expr, answer, richCopyBtn(() => String(item.calculator.answer), "copy answer"));
         frag.append(section);
       } else if (item.subtype === "colorpicker" && item.colorpicker) {
         section.classList.add("rich-colorpicker");
@@ -844,20 +1194,47 @@
         header.append(location);
 
         if (w.current_weather) {
+          const cw = w.current_weather;
           const current = document.createElement("div");
           current.className = "rich-weather-current";
+
+          const icon = document.createElement("span");
+          icon.className = "rich-weather-icon";
+          icon.textContent = weatherIcon(cw.weather?.main || cw.weather?.description);
+
           const temp = document.createElement("span");
           temp.className = "rich-weather-temp";
-          temp.textContent = `${Math.round(w.current_weather.temp)}°`;
+          temp.textContent = `${Math.round(cw.temp)}°`;
+
+          const info = document.createElement("div");
+          info.className = "rich-weather-info";
           const desc = document.createElement("span");
           desc.className = "rich-weather-desc";
-          desc.textContent =
-            w.current_weather.weather?.description || w.current_weather.weather?.main || "";
+          desc.textContent = cw.weather?.description || cw.weather?.main || "";
           const feels = document.createElement("span");
           feels.className = "rich-weather-feels";
-          feels.textContent = `Feels like ${Math.round(w.current_weather.feels_like)}°`;
-          current.append(temp, desc, feels);
+          feels.textContent = `feels like ${Math.round(cw.feels_like)}°`;
+          info.append(desc, feels);
+
+          current.append(icon, temp, info);
           header.append(current);
+
+          const metrics = [];
+          if (cw.humidity != null) metrics.push(["humidity", `${Math.round(cw.humidity)}%`]);
+          if (cw.wind_speed != null) metrics.push(["wind", `${Math.round(cw.wind_speed)} m/s`]);
+          if (cw.uvi != null) metrics.push(["uv index", Math.round(cw.uvi)]);
+          if (cw.pressure != null) metrics.push(["pressure", `${Math.round(cw.pressure)} hPa`]);
+          if (metrics.length) {
+            const stats = document.createElement("div");
+            stats.className = "rich-weather-metrics";
+            for (const [label, value] of metrics) {
+              const metric = document.createElement("div");
+              metric.className = "rich-weather-metric";
+              metric.innerHTML = `<span class="rich-weather-metric-val">${value}</span><span class="rich-weather-metric-label">${label}</span>`;
+              stats.append(metric);
+            }
+            header.append(stats);
+          }
         }
         section.append(header);
 
@@ -870,21 +1247,25 @@
             const dayName = document.createElement("span");
             dayName.className = "rich-weather-dayname";
             const d = new Date(day.ts * 1000);
-            dayName.textContent = d.toLocaleDateString("en", {
-              weekday: "short",
-            });
+            const isToday = d.toDateString() === new Date().toDateString();
+            dayName.textContent = isToday
+              ? "today"
+              : d.toLocaleDateString("en", { weekday: "short" });
+            const dayIcon = document.createElement("span");
+            dayIcon.className = "rich-weather-dayicon";
+            dayIcon.textContent = weatherIcon(day.weather?.main);
             const dayTemp = document.createElement("span");
             dayTemp.className = "rich-weather-daytemp";
             const high = day.temperature?.max ?? day.temperature?.day ?? "";
             const low = day.temperature?.min ?? "";
-            dayTemp.textContent =
+            dayTemp.innerHTML =
               high && low
-                ? `${Math.round(high)}° / ${Math.round(low)}°`
-                : `${Math.round(high || low)}°`;
+                ? `<b>${Math.round(high)}°</b> ${Math.round(low)}°`
+                : `<b>${Math.round(high || low)}°</b>`;
             const dayDesc = document.createElement("span");
             dayDesc.className = "rich-weather-daydesc";
             dayDesc.textContent = day.weather?.main || "";
-            dayEl.append(dayName, dayTemp, dayDesc);
+            dayEl.append(dayName, dayIcon, dayTemp, dayDesc);
             forecast.append(dayEl);
           }
           section.append(forecast);
@@ -1153,7 +1534,7 @@
         result.className = "rich-conversion-result";
         result.innerHTML = `<span class="rich-conversion-from">${u.amount} ${fromDisplay}</span> = <span class="rich-conversion-to">${converted} ${toDisplay}</span>`;
 
-        section.append(result);
+        section.append(result, richCopyBtn(() => String(converted), "copy result"));
         frag.append(section);
       } else if (item.subtype === "timezones" && item.timezones?.timezones?.length) {
         section.classList.add("rich-timezones");
@@ -1345,18 +1726,22 @@
 
         const label = document.createElement("div");
         label.className = "rich-timestamp-label";
-        label.textContent = "Current Unix Timestamp";
+        label.textContent = "current unix timestamp";
 
+        let current = Math.floor(Date.now() / 1000);
         const update = () => {
-          const now = Math.floor(Date.now() / 1000);
-          display.textContent = now.toString();
+          current = Math.floor(Date.now() / 1000);
+          display.textContent = current.toString();
           readable.textContent = new Date().toLocaleString();
         };
 
         update();
-        setInterval(update, 1000);
+        const tsInterval = setInterval(() => {
+          if (!section.isConnected) return clearInterval(tsInterval);
+          update();
+        }, 1000);
 
-        section.append(display, label, readable);
+        section.append(display, richCopyBtn(() => String(current), "copy timestamp"), label, readable);
         frag.append(section);
       } else if (item.subtype === "currency" && item.currency) {
         section.classList.add("rich-currency");
@@ -1396,6 +1781,14 @@
         } else {
           section.append(result);
         }
+
+        if (converted != null)
+          section.append(
+            richCopyBtn(
+              () => converted.toLocaleString(undefined, { maximumFractionDigits: 2 }),
+              "copy result",
+            ),
+          );
 
         frag.append(section);
       } else if (item.subtype === "stopwatch" || item.stopwatch) {
@@ -1634,6 +2027,135 @@
     return details;
   };
 
+  const renderGenius = (el, d, url) => {
+    el.classList.remove("rich-genius-loading");
+    el.replaceChildren();
+
+    const header = document.createElement("div");
+    header.className = "rich-genius-header";
+
+    if (d.image) {
+      const img = document.createElement("img");
+      img.src = d.image;
+      img.className = "rich-genius-art";
+      img.alt = "";
+      img.loading = "lazy";
+      img.referrerPolicy = "no-referrer";
+      img.onerror = () => img.remove();
+      header.append(img);
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "rich-genius-meta";
+
+    const eyebrow = document.createElement("div");
+    eyebrow.className = "rich-genius-eyebrow";
+    eyebrow.textContent = "lyrics · genius";
+    meta.append(eyebrow);
+
+    const titleEl = document.createElement("a");
+    titleEl.className = "rich-genius-title";
+    titleEl.textContent = d.title || "lyrics";
+    titleEl.href = url;
+    meta.append(titleEl);
+
+    if (d.artist) {
+      const a = document.createElement("div");
+      a.className = "rich-genius-artist";
+      a.textContent = d.artist;
+      meta.append(a);
+    }
+
+    header.append(meta);
+    el.append(header);
+
+    const wrap = document.createElement("div");
+    wrap.className = "rich-genius-lyrics-wrap rich-genius-collapsed";
+
+    const lyricsEl = document.createElement("div");
+    lyricsEl.className = "rich-genius-lyrics";
+
+    let buffer = [];
+    const flushStanza = () => {
+      if (!buffer.length) return;
+      const p = document.createElement("p");
+      p.className = "rich-genius-stanza";
+      p.textContent = buffer.join("\n");
+      lyricsEl.append(p);
+      buffer = [];
+    };
+
+    for (const line of d.lyrics.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) {
+        flushStanza();
+      } else if (/^\[.+\]$/.test(trimmed)) {
+        flushStanza();
+        const h = document.createElement("div");
+        h.className = "rich-genius-section";
+        h.textContent = trimmed.slice(1, -1);
+        lyricsEl.append(h);
+      } else {
+        buffer.push(line);
+      }
+    }
+    flushStanza();
+
+    wrap.append(lyricsEl);
+    el.append(wrap);
+
+    requestAnimationFrame(() => {
+      if (lyricsEl.scrollHeight <= wrap.clientHeight + 5) {
+        wrap.classList.remove("rich-genius-collapsed");
+        return;
+      }
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "rich-genius-toggle";
+      toggle.textContent = "show full lyrics";
+      toggle.onclick = () => {
+        const collapsed = wrap.classList.toggle("rich-genius-collapsed");
+        toggle.textContent = collapsed ? "show full lyrics" : "show less";
+      };
+      el.append(toggle);
+    });
+  };
+
+  const showGeniusInstantAnswer = () => {
+    const firstResult = data.results?.web?.results?.[0];
+    if (!firstResult?.url) return;
+
+    let host, path;
+    try {
+      const u = new URL(firstResult.url);
+      host = u.hostname.replace(/^www\./, "");
+      path = u.pathname.replace(/\/$/, "");
+    } catch {
+      return;
+    }
+
+    if (host !== "genius.com") return;
+    if (!/^\/[A-Za-z0-9_%-]+-lyrics$/.test(path)) return;
+
+    const placeholder = document.createElement("section");
+    placeholder.className = "rich-result rich-genius rich-genius-loading";
+
+    const spinner = document.createElement("div");
+    spinner.className = "rich-genius-spinner";
+    spinner.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M12 3a9 9 0 1 0 9 9"/></svg><span>loading lyrics from genius…</span>`;
+    placeholder.append(spinner);
+
+    document.getElementById("results-all").prepend(placeholder);
+
+    fetch(`/g?u=${encodeURIComponent(firstResult.url)}`)
+      .then((r) => (r.ok ? r.json() : Promise.reject()))
+      .then((d) => {
+        if (d?.lyrics) renderGenius(placeholder, d, firstResult.url);
+        else placeholder.remove();
+      })
+      .catch(() => placeholder.remove());
+  };
+
   const renderAllTab = () => {
     const results = data.results;
     const mixed = results.mixed || [];
@@ -1774,6 +2296,14 @@
   } else {
     document.getElementById("results-all").append(renderAllTab());
     document.getElementById("sidebar").append(renderSidebar());
+    showGeniusInstantAnswer();
+
+    import("/s/widgets.js")
+      .then(({ renderLocalWidgets }) => {
+        const widget = renderLocalWidgets(currentQuery);
+        if (widget) document.getElementById("results-all").prepend(widget);
+      })
+      .catch(() => {});
   }
 
   let pk = "__results_pk__";
@@ -1854,7 +2384,15 @@
 
   document.addEventListener("keydown", (event) => {
     const input = document.querySelector(".search-bar input");
-    if (document.activeElement === input) return;
+    const ae = document.activeElement;
+    if (
+      ae &&
+      (ae.tagName === "INPUT" ||
+        ae.tagName === "TEXTAREA" ||
+        ae.tagName === "SELECT" ||
+        ae.isContentEditable)
+    )
+      return;
 
     if (event.key === "/") {
       input.focus();
