@@ -2,7 +2,40 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <script defer data-domain="search.tiago.zip" src="https://palantir.estrogen.delivery/Pn7xQk2.js"></script>
+    <script>
+      try {
+        const d = document.documentElement,
+          L = localStorage;
+        const a = L.getItem("ms-accent");
+        if (a) d.style.setProperty("--blue", a);
+        const t = L.getItem("ms-theme"),
+          q = matchMedia("(prefers-color-scheme: light)"),
+          pick = () => (t === "light" ? "light" : t === "dark" || t === "amoled" ? "dark" : q.matches ? "light" : "dark");
+        d.dataset.theme = pick();
+        if (t === "amoled") d.dataset.amoled = "";
+        if (L.getItem("ms-contrast") === "1") d.dataset.contrast = "";
+        if (t !== "light" && t !== "dark" && t !== "amoled") q.addEventListener("change", () => (d.dataset.theme = pick()));
+        const m = L.getItem("ms-mascot");
+        if (m && m !== "teto") {
+          d.dataset.mascot = m;
+          addEventListener("DOMContentLoaded", () => {
+            const s = `/s/${m}.webp`,
+              f = document.querySelector("link[rel~=icon]");
+            if (f) f.href = s;
+            document.querySelectorAll('img[src*="teto"]').forEach((i) => {
+              if (i.closest(".mascot-picker")) return;
+              i.src = s;
+              i.style.objectFit = "contain";
+            });
+          });
+        }
+      } catch {}
+    </script>
+    <script
+      async
+      data-domain="search.tiago.zip"
+      src="https://palantir.estrogen.delivery/Pn7xQk2.privacy.js"
+    ></script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>about / search.tiago.zip</title>
     <meta name="theme-color" content="#1F1E2E" />
@@ -72,12 +105,80 @@
         --sh-keyword: #89b4fa;
         --sh-comment: #6c7086;
         --text: #cdd6f4;
+        --heading: #e5e9f8;
         --bg: #1f1e2e;
         --surface0: #313244;
         --surface1: #45475a;
         --subtext: #a6adc8;
         --blue: #89b4fa;
         --muted: #7f849c;
+        --green: #a6e3a1;
+        --line: color-mix(in srgb, var(--surface0) 85%, transparent);
+        --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+        --ease-spring: cubic-bezier(0.22, 1.02, 0.3, 1);
+      }
+
+      :root[data-theme="light"] {
+        color-scheme: light;
+        --text: #4c4f69;
+        --bg: #eff1f5;
+        --surface0: #ccd0da;
+        --surface1: #bcc0cc;
+        --subtext: #6c6f85;
+        --blue: #1e66f5;
+        --muted: #7c7f93;
+        --green: #40a02b;
+        --red: #d20f39;
+        --yellow: #df8e1d;
+        --heading: #2c2f45;
+        --sh-class: #7287fd;
+        --sh-identifier: #40a02b;
+        --sh-sign: #4c4f69;
+        --sh-property: #179299;
+        --sh-entity: #04a5e5;
+        --sh-jsxliterals: #fe640b;
+        --sh-string: #df8e1d;
+        --sh-keyword: #1e66f5;
+        --sh-comment: #9ca0b0;
+      }
+
+      :root[data-theme="dark"][data-amoled] {
+        --bg: #000;
+        --surface0: #131318;
+        --surface1: #222228;
+      }
+
+      :root[data-theme="dark"][data-contrast] {
+        --text: #ffffff;
+        --subtext: #e1e5f4;
+        --muted: #bcc2d8;
+        --surface1: #7a7f9c;
+      }
+
+      :root[data-theme="light"][data-contrast] {
+        --text: #14151f;
+        --subtext: #2e3044;
+        --muted: #454860;
+        --surface1: #7c7f93;
+      }
+
+      :root[data-mascot="spongebob"] {
+        --blue: #f4c842;
+      }
+      :root[data-mascot="gumi"] {
+        --blue: #a6e3a1;
+      }
+      :root[data-mascot="miku"] {
+        --blue: #4fd6c6;
+      }
+      :root[data-mascot="ralsei"] {
+        --blue: #3ecf8e;
+      }
+
+      :root.no-transitions *:not(.toggle-track),
+      :root.no-transitions *:not(.toggle-track)::before,
+      :root.no-transitions *:not(.toggle-track)::after {
+        transition: none !important;
       }
 
       html {
@@ -103,6 +204,10 @@
         min-height: 100vh;
         flex-direction: column;
         overflow-x: hidden;
+      }
+
+      ::selection {
+        background: color-mix(in srgb, var(--blue) 30%, transparent);
       }
 
       h1,
@@ -134,8 +239,8 @@
         margin-top: 15px;
 
         @media (max-width: 800px) {
-          padding-left: 12px;
-          padding-right: 12px;
+          padding-left: 16px;
+          padding-right: 16px;
         }
       }
 
@@ -148,10 +253,13 @@
           background-color: var(--surface0);
           border: 1px solid #7f849c78;
           width: 100%;
-          border-radius: 6px;
+          border-radius: 10px;
           display: flex;
           max-width: 672px;
           cursor: text;
+          transition:
+            border-color 150ms var(--ease-out),
+            box-shadow 200ms var(--ease-out);
 
           &:has(input:focus) {
             border-color: #bac2de;
@@ -167,6 +275,7 @@
             font-size: 1em;
             font-family: inherit;
             color: var(--text);
+            caret-color: var(--blue);
 
             &:focus {
               outline: none;
@@ -181,21 +290,47 @@
           button {
             aspect-ratio: 1;
             height: 100%;
-            border-radius: 13.6px;
+            border-radius: 8px;
             border: none;
             background-color: transparent;
             cursor: pointer;
             display: flex;
             align-items: center;
-            color: var(--text);
+            color: var(--subtext);
             transform: scale(0.9);
             justify-content: center;
+            transition:
+              color 100ms var(--ease-out),
+              scale 200ms var(--ease-out);
 
             svg {
               width: 20px;
               height: 28px;
             }
+
+            &:active {
+              scale: 0.92;
+            }
+
+            &:focus-visible {
+              outline: 2px solid var(--blue);
+              outline-offset: -2px;
+            }
           }
+
+          &:has(input:focus) button {
+            color: var(--text);
+          }
+        }
+      }
+
+      @media (hover: hover) {
+        .search-container .search-bar:not(:has(input:focus)):hover {
+          border-color: #7f849cb0;
+        }
+
+        .search-container .search-bar button:hover {
+          color: var(--text);
         }
       }
 
@@ -207,12 +342,12 @@
         padding-left: 18px;
         padding-right: 18px;
         gap: 58px;
-        margin-top: 12px;
-        margin-bottom: 3em;
+        margin-top: 20px;
+        margin-bottom: 4em;
 
         @media (max-width: 800px) {
-          padding-left: 12px;
-          padding-right: 12px;
+          padding-left: 16px;
+          padding-right: 16px;
           flex-direction: column-reverse;
           gap: 32px;
         }
@@ -223,10 +358,19 @@
         display: block;
         width: 100%;
         color: var(--text);
-        line-height: 28px;
+        font-size: 16px;
+        line-height: 1.7;
 
         @media (max-width: 800px) {
           max-width: 100%;
+        }
+
+        > :first-child {
+          margin-top: 0;
+        }
+
+        p {
+          margin: 0 0 14px;
         }
 
         strong {
@@ -239,88 +383,143 @@
 
         h1,
         h2,
-        h3 {
-          line-height: 1.3;
+        h3,
+        b {
+          color: var(--heading);
         }
 
         h1 {
-          font-size: 24px;
+          font-size: 28px;
+          line-height: 1.2;
+          font-weight: 600;
+          letter-spacing: -0.02em;
+          margin: 8px 0 12px;
         }
 
         h2 {
-          font-size: 17px;
-          margin-top: 1.8rem;
+          font-size: 16.5px;
+          line-height: 1.35;
           font-weight: 600;
-          margin-bottom: -10px;
+          margin: 28px 0 6px;
         }
 
         .bigh2 {
-          margin: 48px 0 16px;
-          border-top: 1px solid #e5e9f824;
-          padding-top: 24px;
+          margin: 52px 0 14px;
+          border-top: 1px solid var(--line);
+          padding-top: 28px;
           letter-spacing: -0.02em;
-          line-height: 32px;
-          font-size: 24px;
+          line-height: 1.3;
+          font-size: 22px;
+          scroll-margin-top: 16px;
+        }
+
+        h1 + .bigh2 {
+          margin-top: 28px;
+        }
+
+        .bigh2 + h2 {
+          margin-top: 20px;
         }
 
         h3 {
-          font-size: 17px;
+          font-size: 15px;
+          line-height: 1.4;
           font-weight: 600;
-          margin-bottom: -10px;
-          margin-top: 22px;
-        }
-
-        h1,
-        h2,
-        h3,
-        b {
-          color: #e5e9f8;
+          margin: 26px 0 8px;
         }
 
         a {
           color: var(--blue);
-          text-decoration: underline;
+          text-decoration-line: underline;
+          text-decoration-thickness: 1px;
+          text-decoration-color: color-mix(in srgb, var(--blue) 40%, transparent);
+          text-underline-position: from-font;
+          text-underline-offset: 3px;
+          text-decoration-skip-ink: auto;
+          border-radius: 3px;
+          transition: text-decoration-color 150ms var(--ease-out);
 
-          &:hover {
-            text-decoration: none;
+          &:focus-visible {
+            outline: 2px solid var(--blue);
+            outline-offset: 2px;
+          }
+        }
+
+        @media (hover: hover) {
+          a:hover {
+            text-decoration-color: var(--blue);
+          }
+        }
+
+        .h-anchor {
+          margin-left: 8px;
+          color: var(--muted);
+          text-decoration: none;
+          font-weight: 500;
+          opacity: 0;
+          transition:
+            opacity 150ms var(--ease-out),
+            color 100ms var(--ease-out);
+
+          &:focus-visible {
+            opacity: 1;
+          }
+        }
+
+        @media (hover: hover) {
+          h2:hover .h-anchor {
+            opacity: 1;
+          }
+
+          .h-anchor:hover {
+            color: var(--blue);
           }
         }
 
         code {
-          background: rgba(255, 255, 255, 0.06);
-          padding: 0.15em 0.35em;
-          border-radius: 4px;
-          font-family: ui-monospace, SFMono-Regular, monospace;
-          font-size: 0.9em;
+          background: color-mix(in srgb, var(--surface0) 75%, transparent);
+          padding: 0.12em 0.38em;
+          border-radius: 5px;
+          font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+          font-size: 0.86em;
+          color: var(--heading);
         }
 
         pre {
-          background: rgba(0, 0, 0, 0.35);
-          padding: 12px;
-          border-radius: 6px;
+          background: color-mix(in srgb, var(--surface0) 40%, var(--bg));
+          padding: 14px 16px;
+          border-radius: 12px;
+          box-shadow: 0 0 0 1px var(--line);
           overflow-x: auto;
-          margin: 1em 0;
+          margin: 12px 0 18px;
+          font-size: 13.5px;
+          line-height: 1.65;
+          scrollbar-width: thin;
 
           code {
             background: none;
             padding: 0;
-            font-size: 0.9em;
-            position: relative;
+            font-size: inherit;
+            color: var(--text);
           }
         }
 
         ul,
         ol {
-          padding-left: 1.4em;
-          margin: 0.75em 0;
-          margin-top: 20px;
+          padding-left: 1.3em;
+          margin: 8px 0 18px;
           display: flex;
           flex-direction: column;
+          gap: 4px;
         }
 
         li {
-          margin: 0.3em 0;
-          margin-bottom: -1px;
+          margin: 0;
+          padding-left: 2px;
+
+          &::marker {
+            color: var(--muted);
+          }
 
           b {
             font-weight: 500;
@@ -328,7 +527,7 @@
         }
 
         blockquote {
-          border-left: 3px solid #a6e3a1;
+          border-left: 3px solid var(--green);
           padding-left: 12px;
           margin: 1em 0;
           opacity: 0.9;
@@ -339,6 +538,54 @@
         font-family: "InterVar";
         font-display: swap;
         src: url("/s/inter-var-v4.woff2");
+      }
+
+      .shortcuts {
+        list-style: none;
+        padding: 0;
+        display: grid;
+        grid-template-columns: auto 1fr;
+        column-gap: 16px;
+        row-gap: 8px;
+        align-items: baseline;
+
+        li {
+          display: grid;
+          grid-template-columns: subgrid;
+          grid-column: 1 / -1;
+          align-items: baseline;
+          padding: 0;
+        }
+      }
+
+      .keys {
+        display: flex;
+        gap: 4px;
+        justify-content: flex-start;
+      }
+
+      kbd {
+        display: inline-grid;
+        place-items: center;
+        min-width: 24px;
+        height: 24px;
+        padding: 0 7px;
+        font: inherit;
+        font-size: 13px;
+        line-height: 1;
+        color: var(--heading);
+        background: var(--surface0);
+        border-radius: 6px;
+        box-shadow:
+          inset 0 -1px 0 color-mix(in srgb, #000 35%, transparent),
+          0 0 0 1px var(--line);
+        white-space: nowrap;
+      }
+
+      .made-in {
+        margin-top: 40px;
+        color: var(--muted);
+        font-size: 14px;
       }
     </style>
     <meta name="color-scheme" content="dark" />
@@ -357,7 +604,7 @@
       <form action="/">
         <div class="search-container">
           <div class="search-bar">
-            <input name="q" value="" placeholder="search…" />
+            <input name="q" value="" placeholder="search…" aria-label="search" />
 
             <button title="search!" type="submit">
               <svg
@@ -382,12 +629,13 @@
     <div class="body">
       <main>
         <p>
-          search.tiago.zip is a metasearch engine that scrapes results from brave search, powered by
-          cloudflare workers. it doesn't track you and, unlike many other metasearch engines such as
-          Searx, feels fast and looks nice.
+          search.tiago.zip is very pretty and fast metasearch engine running on cf workers, sourcing
+          answers from brave search and kagi :3
         </p>
 
-        <h2 class="bigh2">setting it as your default engine</h2>
+        <p><a href="https://github.com/tiagozip/metasearch" target="_blank">source code</a></p>
+
+        <h2 class="bigh2" id="default-engine">setting it as your default engine</h2>
 
         <p>
           <b>firefox-based browsers:</b> right-click the url bar and select "Add
@@ -407,45 +655,54 @@
         </ul>
         <p>then save, scroll down to the newly created entry, click the "…" and "make default"</p>
 
-        <h2 class="bigh2">privacy</h2>
+        <h2 class="bigh2" id="privacy">privacy</h2>
         <h2>anonymous traffic analytics</h2>
         <p>
-          we use plausible to get an approximate number of active users, fully anonymously. no
-          identifiable information about you or your requests is ever stored.
-          <a href="https://plausible.io/privacy-focused-web-analytics" target="_blank"
-            >learn more about plausible’s dedication to privacy</a
-          >
+          we use a custom, privacy-hardened and first-party fork of plausible to get an approximate number of active users,
+          fully anonymously. no identifiable information about you or your requests is ever stored.
+        </p>
+
+        <h2>results</h2>
+        <p>
+          we source our results from brave. they don't store your queries and can't see your ip
+          address or know who you are.
         </p>
 
         <h2>data sharing</h2>
-        <p>
-          we do <b>*not*</b> share your data with 3rd-parties. we need to send brave your search
-          queries to get result but they don't store them and can't see your ip address or know who
-          you are.
-        </p>
-
-        <h2>self-hosting</h2>
-        <p>
-          if you'd rather selfhost this, please follow the guide in
-          <a href="https://github.com/tiagozip/metasearch" target="_blank">the github repo</a>
-        </p>
+        <p>we do not collect or share your data. meow.</p>
 
         <h2>keyboard shortcuts</h2>
-        <ul>
-          <li><b>j / ↑</b> — move highlight up a result</li>
-          <li><b>k / ↓</b> — move highlight down a result</li>
-          <li><b>←</b> — show previous image's details</li>
-          <li><b>→</b> — show next image's details</li>
-          <li><b>/</b> — focus the search bar</li>
-          <li><b>w</b> — open the web results tab</li>
-          <li><b>i</b> — open the web images tab</li>
-          <li><b>n</b> — open the web news tab</li>
-          <li><b>esc</b> — close details panel</li>
+        <ul class="shortcuts">
+          <li><span class="keys"><kbd>j</kbd><kbd>↓</kbd></span><span>move highlight down a result</span></li>
+          <li><span class="keys"><kbd>k</kbd><kbd>↑</kbd></span><span>move highlight up a result</span></li>
+          <li><span class="keys"><kbd>←</kbd></span><span>show previous image's details</span></li>
+          <li><span class="keys"><kbd>→</kbd></span><span>show next image's details</span></li>
+          <li><span class="keys"><kbd>/</kbd><kbd>a</kbd></span><span>focus the search bar, cursor at the end</span></li>
+          <li><span class="keys"><kbd>i</kbd></span><span>focus the search bar, cursor at the start</span></li>
+          <li><span class="keys"><kbd>cc</kbd><kbd>S</kbd></span><span>clear the search bar and focus it</span></li>
+          <li><span class="keys"><kbd>w</kbd></span><span>open the web results tab</span></li>
+          <li><span class="keys"><kbd>p</kbd></span><span>open the images tab</span></li>
+          <li><span class="keys"><kbd>n</kbd></span><span>open the news tab</span></li>
+          <li><span class="keys"><kbd>esc</kbd></span><span>close details panel</span></li>
         </ul>
 
-        <p>made and hosted in the EU 🇪🇺</p>
+        <p class="made-in">made and hosted in the EU 🇪🇺</p>
       </main>
     </div>
+    <script>
+      for (const h of document.querySelectorAll("main h2[id]")) {
+        const a = document.createElement("a");
+        a.className = "h-anchor";
+        a.href = `#${h.id}`;
+        a.textContent = "#";
+        a.setAttribute("aria-label", `link to ${h.textContent}`);
+        h.append(a);
+      }
+
+      if (location.hash === "#settings") {
+        import("/s/settings.js").then((m) => m.openSettings());
+      }
+    </script>
+    <script src="/s/omnibox.js" type="module"></script>
   </body>
-  <script defer data-domain="search.tiago.zip" src="https://a.tiago.zip/js/script.js"></script>
 </html>

@@ -1,21 +1,54 @@
 (() => {
-  const solveCaptcha = async (a) => {
-    const { solveCaptcha } = await import("/s/captcha.js");
-    return solveCaptcha(a);
+  if (!self.__ms) return;
+  const captcha = () => import("/s/captcha.js");
+  const solveCaptcha = async () => (await captcha()).solveCaptcha();
+  const refillPool = async () =>
+    (await captcha()).refill({ force: true }).catch(() => false);
+  const refillWhenLow = (results) => {
+    if (results?.pow_low) captcha().then((m) => m.refillWhenIdle());
   };
 
   const safeUrl = (url) => {
     if (!url) return "#";
     try {
       const parsed = new URL(url);
-      if (parsed.protocol === "http:" || parsed.protocol === "https:") return url;
+      if (parsed.protocol === "http:" || parsed.protocol === "https:")
+        return url;
     } catch {}
     return "#";
   };
 
+  const safeHtml = (html) => {
+    const allowed = new Set(["strong", "b", "em", "br"]);
+    const doc = new DOMParser().parseFromString(
+      String(html || ""),
+      "text/html",
+    );
+    const walk = (node, out) => {
+      for (const child of node.childNodes) {
+        if (child.nodeType === Node.TEXT_NODE) {
+          out.append(child.textContent);
+          continue;
+        }
+        if (child.nodeType !== Node.ELEMENT_NODE) continue;
+        const tag = child.tagName.toLowerCase();
+        if (!allowed.has(tag)) {
+          walk(child, out);
+          continue;
+        }
+        const el = document.createElement(tag);
+        walk(child, el);
+        out.append(el);
+      }
+    };
+    const frag = document.createElement("div");
+    walk(doc.body, frag);
+    return frag.innerHTML;
+  };
+
   let isLoading = false;
   let hasMoreResults = true;
-  let pk = "__results_pk__";
+  let pk = self.__ms.pk;
   const currentQuery = new URLSearchParams(window.location.search).get("q");
 
   const renderNewsResult = (r) => {
@@ -59,11 +92,6 @@
     header.append(siteNameSpan);
 
     if (age) {
-      const dot = document.createElement("span");
-      dot.className = "news-result-dot";
-      dot.textContent = "·";
-      header.append(dot);
-
       const ageSpan = document.createElement("span");
       ageSpan.className = "news-result-age";
       ageSpan.textContent = age;
@@ -73,7 +101,7 @@
     if (isLive) {
       const liveBadge = document.createElement("span");
       liveBadge.className = "news-result-live";
-      liveBadge.textContent = "LIVE";
+      liveBadge.textContent = "live";
       header.append(liveBadge);
     }
 
@@ -81,7 +109,7 @@
 
     const titleEl = document.createElement("h2");
     titleEl.className = "news-result-title";
-    titleEl.innerHTML = title;
+    titleEl.innerHTML = `<span>${safeHtml(title)}</span>`;
     content.append(titleEl);
 
     if (description) {
@@ -101,6 +129,7 @@
       thumbImg.src = thumb;
       thumbImg.alt = "";
       thumbImg.loading = "lazy";
+      thumbImg.onload = () => thumbWrapper.classList.add("loaded");
       thumbImg.onerror = () => thumbWrapper.remove();
       thumbWrapper.append(thumbImg);
 
@@ -108,7 +137,8 @@
     } else {
       const placeholder = document.createElement("div");
       placeholder.className = "news-result-thumb-placeholder";
-      placeholder.innerText = `>.<`;
+      placeholder.setAttribute("aria-hidden", "true");
+      placeholder.textContent = ">.<";
       link.append(placeholder);
     }
 
@@ -120,15 +150,13 @@
     const container = document.getElementById("news-results");
     const frag = document.createDocumentFragment();
 
-    if (!results || !results.length) {
+    if (!results?.length) {
       const noResults = document.createElement("div");
       noResults.className = "no-results";
-      noResults.textContent = "No news found";
+      noResults.textContent = "no news found";
       frag.append(noResults);
     } else {
-      for (const r of results) {
-        frag.append(renderNewsResult(r));
-      }
+      for (const r of results) frag.append(renderNewsResult(r));
     }
 
     container.append(frag);
@@ -138,9 +166,7 @@
     const container = document.getElementById("news-results");
     const frag = document.createDocumentFragment();
 
-    for (const r of results) {
-      frag.append(renderNewsResult(r));
-    }
+    for (const r of results) frag.append(renderNewsResult(r));
 
     container.append(frag);
   };
@@ -150,7 +176,7 @@
 
     isLoading = true;
     const loadingEl = document.getElementById("loading-indicator");
-    loadingEl.style.display = "flex";
+    loadingEl.classList.add("visible");
 
     try {
       const res = await fetch("/p", {
@@ -159,8 +185,7 @@
           "X-Galileo-Hash": [...`${currentQuery}${pk}`]
             .reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 0)
             .toString(16),
-          "X-Galileo-JWT": "__results_cl__",
-          "X-Galileo-Pass": "%%galileo_pass%%",
+          "X-Galileo-JWT": self.__ms.cl,
         },
         body: pk,
       });
@@ -168,41 +193,46 @@
       pk = res.headers.get("x-galileo-upk") || pk;
       const newData = await res.json();
 
-      if (newData.captchaHtml) {
-        await solveCaptcha(newData.captchaHtml);
-        loadMoreNews();
+      if (newData.pow_required) {
+        if (await refillPool()) setTimeout(loadMoreNews);
+        else hasMoreResults = false;
         return;
       }
+      refillWhenLow(newData);
 
       if (newData.error || !newData.results?.length) {
         hasMoreResults = false;
-        loadingEl.style.display = "none";
+        loadingEl.classList.remove("visible");
         if (!newData.results?.length) {
           const endEl = document.createElement("div");
           endEl.className = "end-of-results";
-          endEl.textContent = "No more news";
+          endEl.textContent = "no more news";
           document.getElementById("news-results").append(endEl);
         }
         return;
       }
 
       appendNews(newData.results);
-      hasMoreResults = newData.more_results_available !== false && newData.results.length > 0;
+      hasMoreResults =
+        newData.more_results_available !== false && newData.results.length > 0;
     } catch (err) {
       console.error("failed to load more news:", err);
     } finally {
       isLoading = false;
       if (document.getElementById("loading-indicator")) {
-        document.getElementById("loading-indicator").style.display = "none";
+        document
+          .getElementById("loading-indicator")
+          .classList.remove("visible");
       }
     }
   };
 
-  const data = __results_template__;
+  const data = self.__ms.data;
   hasMoreResults = data.more_results_available !== false;
+  refillWhenLow(data);
 
-  if (data.captchaHtml) {
-    solveCaptcha(data.captchaHtml).then(() => {
+  if (data.pow_required) {
+    solveCaptcha().then(() => {
       location.reload();
     });
   } else {
@@ -227,21 +257,36 @@
     }
   }
 
+  const keyState = { key: "", at: 0 };
   document.addEventListener("keydown", (event) => {
     const input = document.querySelector(".search-bar input");
     if (document.activeElement === input) return;
 
-    if (event.key === "/") {
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+
+    const lastKey = keyState.key;
+    const quick = Date.now() - keyState.at < 600;
+    keyState.key = event.key;
+    keyState.at = Date.now();
+
+    if (
+      ["/", "i", "a", "S"].includes(event.key) ||
+      (event.key === "c" && lastKey === "c" && quick)
+    ) {
+      if (event.key === "S" || event.key === "c") input.value = "";
       input.focus();
-      input.setSelectionRange(input.value.length, input.value.length);
+      const at = event.key === "i" ? 0 : input.value.length;
+      input.setSelectionRange(at, at);
+      keyState.key = "";
       event.preventDefault();
+      return;
     }
 
     if (event.key === "w") {
       document.querySelectorAll(".tabs .tab")[0].click();
     }
 
-    if (event.key === "i") {
+    if (event.key === "p") {
       document.querySelectorAll(".tabs .tab")[1].click();
     }
 
@@ -249,25 +294,51 @@
       document.querySelectorAll(".tabs .tab")[2].click();
     }
 
+    const visibleResults = () =>
+      [...document.querySelectorAll(".news-result-link")].filter((r) =>
+        r.checkVisibility(),
+      );
+
+    if (event.key === "y" && lastKey === "y" && quick) {
+      const results = visibleResults();
+      const target = results.includes(document.activeElement)
+        ? document.activeElement
+        : results.find((r) => r.getBoundingClientRect().top >= 0);
+      keyState.key = "";
+      if (!target?.href) return;
+      (navigator.clipboard?.writeText(target.href) ?? Promise.reject())
+        .then(
+          () => "link copied",
+          () => "couldn't copy the link",
+        )
+        .then((text) => {
+          document.querySelector(".ms-toast")?.remove();
+          const toast = Object.assign(document.createElement("div"), {
+            className: "ms-toast",
+            role: "status",
+            textContent: text,
+          });
+          document.body.append(toast);
+          setTimeout(() => toast.remove(), 1600);
+        });
+      return;
+    }
+
     if (["j", "k", "ArrowUp", "ArrowDown"].includes(event.key)) {
-      const results = Array.from(document.querySelectorAll(".news-result-link"));
+      const results = visibleResults();
       if (!results.length) return;
 
-      let active = document.activeElement;
-      let index = results.indexOf(active);
-
-      if (event.key === "k" || event.key === "ArrowDown") {
-        if (index === -1 || index === results.length - 1) {
-          index = 0;
-        } else {
-          index++;
-        }
-      } else if (event.key === "j" || event.key === "ArrowUp") {
-        if (index <= 0) {
-          index = results.length - 1;
-        } else {
-          index--;
-        }
+      const down = event.key === "j" || event.key === "ArrowDown";
+      let index = results.indexOf(document.activeElement);
+      if (index === -1) {
+        index = down
+          ? results.findIndex((r) => r.getBoundingClientRect().top >= 0)
+          : results.findLastIndex(
+              (r) => r.getBoundingClientRect().bottom <= innerHeight,
+            );
+        if (index === -1) index = down ? 0 : results.length - 1;
+      } else {
+        index = (index + (down ? 1 : -1) + results.length) % results.length;
       }
 
       results[index].focus();

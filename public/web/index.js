@@ -1,19 +1,264 @@
+import { menuPicker } from "../web/menu.js";
+
 (() => {
-  let isLoading, hasHadWebResult;
+  if (!self.__ms) return;
+  let isLoading, hasHadWebResult, firstWebThumb, spotifyShown;
+  let webCount = 0;
   const currentQuery = new URLSearchParams(window.location.search).get("q");
 
-  const solveCaptcha = async (a) => {
-    const { solveCaptcha } = await import("/s/captcha.js");
-    return solveCaptcha(a);
+  const pref = (k) => {
+    try {
+      return localStorage.getItem(k) || "";
+    } catch {
+      return "";
+    }
   };
+  const domainRules = () => {
+    let raw;
+    try {
+      raw = JSON.parse(pref("ms-domains") || "{}");
+    } catch {
+      raw = {};
+    }
+    const exact = {};
+    const patterns = [];
+    for (const [p, rule] of Object.entries(raw)) {
+      if (/^\/.+\/$/s.test(p)) {
+        try {
+          patterns.push({ re: new RegExp(p.slice(1, -1), "i"), rule });
+        } catch {}
+      } else if (p.includes("*")) {
+        const parts = p.replace(/\*+/g, "*").split("*");
+        if (parts.length > 4) continue;
+        const body = parts
+          .map((x) => x.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
+          .join(".*");
+        patterns.push({
+          re: new RegExp(`^(?:.+\\.)?${body}$`),
+          host: true,
+          rule,
+        });
+      } else exact[p] = rule;
+    }
+    return { exact, patterns };
+  };
+  const ruleFor = (url, { exact, patterns }) => {
+    let host;
+    try {
+      host = new URL(url).hostname.replace(/^www\./, "");
+    } catch {
+      return;
+    }
+    for (let d = host; d.includes("."); d = d.slice(d.indexOf(".") + 1)) {
+      if (Object.hasOwn(exact, d)) return exact[d];
+    }
+    return patterns.find((p) => p.re.test(p.host ? host : url))?.rule;
+  };
+  const arrange = (list = []) => {
+    const rules = domainRules();
+    const rank = { raise: 0, lower: 2 };
+    return list
+      .map((r) => ({ r, rule: ruleFor(r.url, rules) }))
+      .filter(({ rule }) => rule !== "block")
+      .sort((a, b) => (rank[a.rule] ?? 1) - (rank[b.rule] ?? 1))
+      .map(({ r }) => r);
+  };
+  const dropBlocked = (list = []) => {
+    const rules = domainRules();
+    return list.filter((r) => ruleFor(r.url, rules) !== "block");
+  };
+
+  document.addEventListener(
+    "click",
+    (e) => {
+      const a = e.target.closest?.("#results-all a[href], #sidebar a[href]");
+      if (!a || pref("ms-newtab") !== "1") return;
+      if (
+        !/^https?:/.test(a.href) ||
+        new URL(a.href).origin === location.origin
+      )
+        return;
+      a.target = "_blank";
+      a.rel = "noopener";
+    },
+    true,
+  );
+
+  const captcha = () => import("/s/captcha.js");
+  const solveCaptcha = async () => (await captcha()).solveCaptcha();
+  const refillPool = async () =>
+    (await captcha()).refill({ force: true }).catch(() => false);
+  const refillWhenLow = (results) => {
+    if (results?.pow_low) captcha().then((m) => m.refillWhenIdle());
+  };
+
+  new MutationObserver(() => {
+    for (const el of document.querySelectorAll(
+      ".news-gallery:not([data-scroller]), .infobox-gallery:not([data-scroller])",
+    )) {
+      el.dataset.scroller = "";
+      const wrap = document.createElement("div");
+      wrap.className = "scroller";
+      el.replaceWith(wrap);
+      wrap.append(el);
+      const arrow = (dir, label, d) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `scroller-btn ${dir}`;
+        btn.tabIndex = -1;
+        btn.setAttribute("aria-label", label);
+        btn.innerHTML = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
+        btn.onclick = () =>
+          el.scrollBy({
+            left: (dir === "prev" ? -1 : 1) * el.clientWidth * 0.8,
+            behavior: "smooth",
+          });
+        wrap.append(btn);
+      };
+      arrow("prev", "scroll left", "M15 6l-6 6l6 6");
+      arrow("next", "scroll right", "M9 6l6 6l-6 6");
+      const update = () => {
+        const max = el.scrollWidth - el.clientWidth;
+        wrap.classList.toggle("can-prev", el.scrollLeft > 2);
+        wrap.classList.toggle("can-next", el.scrollLeft < max - 2);
+      };
+      el.addEventListener("scroll", update, { passive: true });
+      new ResizeObserver(update).observe(el);
+    }
+  }).observe(document.body, { childList: true, subtree: true });
 
   const safeUrl = (url) => {
     if (!url) return "#";
+    if (/^\/go\/v1\/[\w-]+\.[\w-]{43}$/.test(url)) return url;
     try {
       const parsed = new URL(url);
-      if (parsed.protocol === "http:" || parsed.protocol === "https:") return url;
+      if (parsed.protocol === "http:" || parsed.protocol === "https:")
+        return url;
     } catch {}
     return "#";
+  };
+
+  const thumbSources = (...thumbs) =>
+    thumbs
+      .flatMap((t) => [
+        t?.original && safeUrl(t.original) !== "#"
+          ? `https://external-content.duckduckgo.com/iu/?u=${encodeURIComponent(t.original)}&f=1`
+          : "",
+        t?.src ? safeUrl(t.src) : "",
+      ])
+      .filter((u, i, a) => u.startsWith("https://") && a.indexOf(u) === i);
+
+  const shortAge = (age) =>
+    (age || "")
+      .replace(
+        /^(\d+) (minute|hour|day|week|month|year)s? ago$/,
+        (_, n, u) =>
+          `${n}${{ minute: "m", hour: "h", day: "d", week: "w", month: "mo", year: "y" }[u]} ago`,
+      )
+      .replace(/^([A-Z][a-z]{2})[a-z]+ (\d+, \d{4})$/, "$1 $2");
+
+  const loadThumb = (img, sources, fail) => {
+    let i = 0;
+    img.onerror = () => {
+      i++;
+      if (i < sources.length) img.src = sources[i];
+      else fail();
+    };
+    img.onload = () => {
+      if (
+        img.currentSrc.startsWith("https://external-content.duckduckgo.com/") &&
+        img.naturalWidth === 260 &&
+        img.naturalHeight === 180
+      )
+        img.onerror();
+    };
+    img.src = sources[0];
+  };
+
+  const safeHtml = (html) => {
+    const allowed = new Set([
+      "strong",
+      "b",
+      "em",
+      "br",
+      "span",
+      "p",
+      "ul",
+      "ol",
+      "li",
+      "a",
+    ]);
+    const doc = new DOMParser().parseFromString(
+      String(html || ""),
+      "text/html",
+    );
+    const walk = (node, out) => {
+      for (const child of node.childNodes) {
+        if (child.nodeType === Node.TEXT_NODE) {
+          out.append(child.textContent);
+          continue;
+        }
+        if (child.nodeType !== Node.ELEMENT_NODE) continue;
+        const tag = child.tagName.toLowerCase();
+        if (!allowed.has(tag)) {
+          walk(child, out);
+          continue;
+        }
+        const el = document.createElement(tag);
+        if (tag === "a") {
+          const href = child.getAttribute("href") || "";
+          if (!/^https?:\/\//i.test(href)) {
+            walk(child, out);
+            continue;
+          }
+          el.href = href;
+          el.rel = "noopener";
+        }
+        walk(child, el);
+        out.append(el);
+      }
+    };
+    const frag = document.createElement("div");
+    walk(doc.body, frag);
+    return frag.innerHTML;
+  };
+
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  const animateResize = (
+    el,
+    mutate,
+    { duration = 200, deferCollapse = false } = {},
+  ) => {
+    const h0 = el.getBoundingClientRect().height;
+    for (const a of el.getAnimations()) a.cancel();
+    mutate();
+    if (reducedMotion) return Promise.resolve();
+    const h1 = el.getBoundingClientRect().height;
+    const deferred = deferCollapse && h1 < h0;
+    if (deferred) mutate();
+    const easing = "cubic-bezier(0.23, 1, 0.32, 1)";
+    const anims = [];
+    if (h0 !== h1) {
+      const prevOverflow = el.style.overflow;
+      el.style.overflow = "hidden";
+      el.dataset.resizing = h1 < h0 ? "shrink" : "grow";
+      const a = el.animate(
+        [
+          { height: `${h0}px`, maxHeight: `${h0}px` },
+          { height: `${h1}px`, maxHeight: `${h1}px` },
+        ],
+        { duration: h1 < h0 ? Math.min(duration, 150) : duration, easing },
+      );
+      anims.push(
+        a.finished.finally(() => {
+          if (deferred) mutate();
+          el.style.overflow = prevOverflow;
+          delete el.dataset.resizing;
+        }),
+      );
+    }
+    return Promise.all(anims).catch(() => {});
   };
 
   const analyzeImage = (pick) =>
@@ -22,7 +267,8 @@
       im.crossOrigin = "anonymous";
       im.onerror = () => resolve({ ...pick, broken: true });
       im.onload = () => {
-        const nw = im.naturalWidth, nh = im.naturalHeight;
+        const nw = im.naturalWidth,
+          nh = im.naturalHeight;
         if (!nw || !nh) return resolve({ ...pick, broken: true });
         pick = { ...pick, naturalW: nw, naturalH: nh };
 
@@ -38,9 +284,16 @@
           ctx.drawImage(im, 0, 0, sw, sh);
           const { data } = ctx.getImageData(0, 0, sw, sh);
 
-          let oMinX = sw, oMaxX = -1, oMinY = sh, oMaxY = -1;
-          let cMinX = sw, cMaxX = -1, cMinY = sh, cMaxY = -1;
-          let opaque = 0, dark = 0;
+          let oMinX = sw,
+            oMaxX = -1,
+            oMinY = sh,
+            oMaxY = -1;
+          let cMinX = sw,
+            cMaxX = -1,
+            cMinY = sh,
+            cMaxY = -1;
+          let opaque = 0,
+            dark = 0;
           for (let y = 0; y < sh; y++) {
             for (let x = 0; x < sw; x++) {
               const i = (y * sw + x) * 4;
@@ -51,7 +304,9 @@
               if (x > oMaxX) oMaxX = x;
               if (y < oMinY) oMinY = y;
               if (y > oMaxY) oMaxY = y;
-              const r = data[i], g = data[i + 1], b = data[i + 2];
+              const r = data[i],
+                g = data[i + 1],
+                b = data[i + 2];
               const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
               if (lum < 70) dark++;
               if (r < 235 || g < 235 || b < 235) {
@@ -72,9 +327,7 @@
             ? (cMaxX - cMinX + 1) * (cMaxY - cMinY + 1)
             : opaqueArea;
           const hasWhiteBg =
-            opaqueFillsImage &&
-            hasContent &&
-            contentArea < opaqueArea * 0.7;
+            opaqueFillsImage && hasContent && contentArea < opaqueArea * 0.7;
 
           const cropBbox = hasWhiteBg
             ? { L: cMinX, R: cMaxX, T: cMinY, B: cMaxY }
@@ -82,7 +335,8 @@
 
           const transMarginX = oMinX + (sw - 1 - oMaxX);
           const transMarginY = oMinY + (sh - 1 - oMaxY);
-          const hasTransMargin = transMarginX > sw * 0.05 || transMarginY > sh * 0.05;
+          const hasTransMargin =
+            transMarginX > sw * 0.05 || transMarginY > sh * 0.05;
           const shouldCrop = hasTransMargin || hasWhiteBg;
 
           const darkRatio = opaque ? dark / opaque : 0;
@@ -93,6 +347,7 @@
             broken: false,
             hasWhiteBg,
             needsBackdrop,
+            transparent: opaque < sw * sh * 0.97,
             crop: shouldCrop
               ? {
                   L: cropBbox.L,
@@ -105,18 +360,43 @@
               : null,
           });
         } catch {
-          resolve({ ...pick, broken: false, hasWhiteBg: false, needsBackdrop: false, crop: null });
+          resolve({
+            ...pick,
+            broken: false,
+            hasWhiteBg: false,
+            needsBackdrop: false,
+            crop: null,
+          });
         }
       };
       im.src = pick.src;
     });
 
-  const renderInfoboxImagesAsync = async (rawImages, box, header) => {
-    const picks = pickInfoboxImages(rawImages);
+  const renderInfoboxImagesAsync = async (
+    rawImages,
+    box,
+    header,
+    linkUrl,
+    single = false,
+  ) => {
+    let picks = pickInfoboxImages(rawImages);
+
+    const onlyLogos = picks.length > 0 && picks.every((p) => p.contain);
+    if (!picks.length || onlyLogos) {
+      const heroSrc = data.results?.web?.results?.[0]?.thumbnail?.src;
+      const safe = heroSrc ? safeUrl(heroSrc) : "#";
+      if (safe !== "#") {
+        const hero = await analyzeImage({ src: safe, contain: false });
+        if (!hero.broken && !hero.hasWhiteBg)
+          picks = [{ src: safe, contain: false }];
+      }
+    }
     if (!picks.length) return;
 
     const analyzed = await Promise.all(picks.map(analyzeImage));
-    const valid = analyzed.filter((a) => !a.broken);
+    const valid = analyzed.filter(
+      (a) => !a.broken && Math.min(a.naturalW, a.naturalH) >= 48,
+    );
     if (!valid.length) return;
 
     const noWhiteBg = valid.filter((a) => !a.hasWhiteBg);
@@ -124,8 +404,39 @@
     if (!final.length) return;
 
     const allLogos = final.every((a) => a.contain);
-    const useGallery = !allLogos && final.length >= 3;
-    const display = useGallery ? final.slice(0, 5) : final.slice(0, 2);
+    const useGallery = !single && !allLogos && final.length >= 3;
+    const ranked = [...final].sort(
+      (a, b) => b.naturalW * b.naturalH - a.naturalW * a.naturalH,
+    );
+    const display = useGallery ? ranked.slice(0, 5) : ranked.slice(0, 1);
+    if (firstWebThumb && display.some((a) => a.src === firstWebThumb.src))
+      firstWebThumb.link.remove();
+    const wrapUrl = linkUrl ? safeUrl(linkUrl) : "#";
+    const linkWrap = (cls) => {
+      const w = document.createElement(wrapUrl !== "#" ? "a" : "div");
+      if (wrapUrl !== "#") {
+        w.href = wrapUrl;
+        w.target = "_blank";
+        w.rel = "noopener";
+      }
+      w.className = cls;
+      return w;
+    };
+
+    if (!single && !useGallery && display.length === 1 && !display[0].contain) {
+      const a = display[0];
+      if (a.naturalW / a.naturalH >= 1.3) {
+        const wide = linkWrap("infobox-hero-wide");
+        const img = document.createElement("img");
+        img.src = a.src;
+        img.alt = "";
+        img.loading = "lazy";
+        img.onerror = () => wide.remove();
+        wide.append(img);
+        header.after(wide);
+        return;
+      }
+    }
 
     const container = document.createElement("div");
     container.className = useGallery
@@ -133,9 +444,11 @@
       : `infobox-header-right count-${display.length}`;
 
     for (const a of display) {
-      const wrap = document.createElement("div");
-      wrap.className = useGallery ? "infobox-gallery-item" : "infobox-img-wrap";
+      const wrap = linkWrap(
+        useGallery ? "infobox-gallery-item" : "infobox-img-wrap",
+      );
       if (a.needsBackdrop) wrap.classList.add("needs-backdrop");
+      if (a.transparent && !a.needsBackdrop) wrap.classList.add("transparent");
 
       const img = document.createElement("img");
       img.crossOrigin = "anonymous";
@@ -154,6 +467,11 @@
       if (useNarrow) {
         wrap.classList.add("narrow");
         wrap.style.setProperty("--aspect", visibleAspect.toFixed(4));
+        if (a.transparent && !a.needsBackdrop) box.classList.add("img-inside");
+        box.style.setProperty(
+          "--img-col",
+          `${Math.min(200, Math.max(120, Math.round(280 * visibleAspect)))}px`,
+        );
       }
 
       if (a.crop) {
@@ -196,7 +514,8 @@
 
     const all = raw
       .map((img) => {
-        let src = img?.src || img?.original || (typeof img === "string" ? img : "");
+        let src =
+          img?.src || img?.original || (typeof img === "string" ? img : "");
         if (src?.startsWith?.("//")) src = `https:${src}`;
         if (!src) return null;
         const safe = safeUrl(src);
@@ -222,19 +541,21 @@
     }));
   };
 
-  const renderWebResult = (r) => {
+  const renderWebResult = (r, engine = data.engine) => {
     const favicon = r.meta_url?.favicon || r.profile?.img || "";
     const siteName = r.profile?.name || r.meta_url?.hostname || "";
     const title = r.title || "";
     const age = r.age || "";
     const url = safeUrl(r.url);
-    const thumb = r.thumbnail?.src ? safeUrl(r.thumbnail.src) : "";
+    const thumbs = thumbSources(r.thumbnail);
+    const thumb = thumbs[0] || "";
 
     let urlPath = "";
     let urlSource = "";
     try {
       const parsed = new URL(r.url);
-      urlPath = parsed.hostname.replace("www.", "") + parsed.pathname + parsed.search;
+      urlPath =
+        parsed.hostname.replace("www.", "") + parsed.pathname + parsed.search;
       urlSource = parsed.hostname;
 
       if (urlPath.endsWith("/")) {
@@ -247,7 +568,9 @@
           urlPath = `r/${parts[1]}`;
         }
       } else if (
-        ["x.com", "instagram.com"].some((d) => urlSource.endsWith(`.${d}`) || urlSource === d)
+        ["x.com", "instagram.com"].some(
+          (d) => urlSource.endsWith(`.${d}`) || urlSource === d,
+        )
       ) {
         const parts = parsed.pathname.split("/").filter(Boolean);
         if (parts[0]) {
@@ -266,16 +589,27 @@
         urlPath = "";
       }
     } catch {}
+    const cloakedHost = r.display_url ? r.meta_url?.hostname || "" : "";
+    if (cloakedHost) {
+      urlSource = cloakedHost;
+      urlPath = r.display_url;
+    }
 
     const source = document.createElement("div");
     source.className = "result-source";
 
     if (favicon) {
       const faviconImg = document.createElement("img");
-      faviconImg.src = `https://external-content.duckduckgo.com/ip3/${urlSource}.ico`;
+      faviconImg.src = safeUrl(favicon);
       faviconImg.className = "favicon";
       faviconImg.alt = "";
       faviconImg.loading = "lazy";
+      faviconImg.onerror = () => {
+        const base = urlSource.split(".").slice(-2).join(".");
+        const ddg = `https://external-content.duckduckgo.com/ip3/${base}.ico`;
+        if (base && faviconImg.src !== ddg) faviconImg.src = ddg;
+        else faviconImg.remove();
+      };
       source.append(faviconImg);
     }
 
@@ -284,6 +618,7 @@
     siteNameSpan.textContent = siteName;
     source.append(siteNameSpan);
 
+    if (urlPath.length > 26) urlPath = `${urlPath.slice(0, 25).trimEnd()}…`;
     if (urlPath) {
       const urlPathSpan = document.createElement("span");
       urlPathSpan.className = "url-path";
@@ -294,7 +629,7 @@
     if (age) {
       const ageSpan = document.createElement("span");
       ageSpan.className = "age";
-      ageSpan.textContent = `· ${age}`;
+      ageSpan.textContent = age;
       source.append(ageSpan);
     }
 
@@ -305,16 +640,43 @@
 
     const desc = document.createElement("p");
     desc.className = "result-desc";
-    desc.innerHTML = r.description || "";
+    if (engine === "kagi" || engine === "exa")
+      desc.textContent = r.description || "";
+    else desc.innerHTML = safeHtml(r.description);
+    const extract = data.results?.infobox?.results?.[0]?.extract;
+    if (
+      extract &&
+      (r.meta_url?.hostname || urlSource).endsWith("wikipedia.org") &&
+      /^[A-Z][\w ]{1,20}: |\(\d{4}-\d\d-\d\d\)/.test(desc.textContent)
+    )
+      desc.textContent =
+        extract.match(/^.{80,280}?[.!?](?=\s|$)/)?.[0] || extract.slice(0, 280);
+    const lowTitle = title.toLowerCase();
+    const lowQuery = (currentQuery || "").trim().toLowerCase();
+    for (const b of desc.querySelectorAll("strong, b")) {
+      const text = b.textContent.trim().toLowerCase();
+      if (
+        lowTitle.includes(text) ||
+        (lowQuery && lowTitle.includes(lowQuery) && text.includes(lowQuery))
+      )
+        b.replaceWith(b.textContent);
+    }
 
     const content = document.createElement("div");
     content.className = "result-content";
     content.append(source, titleEl, desc);
 
-    if (r.deep_results?.buttons?.length) {
+    const entityInfo = data.results?.infobox?.results?.[0];
+    let entityHost = "";
+    try {
+      if (isEntity(entityInfo)) entityHost = new URL(entityInfo.url).hostname;
+    } catch {}
+    const coveredByEntity = entityHost && r.meta_url?.hostname === entityHost;
+
+    if (r.deep_results?.buttons?.length && !coveredByEntity) {
       const sitelinks = document.createElement("div");
       sitelinks.className = "sitelinks";
-      for (const b of r.deep_results.buttons) {
+      for (const b of r.deep_results.buttons.slice(0, 4)) {
         const link = document.createElement("a");
         link.href = safeUrl(b.url);
         link.className = "sitelink";
@@ -340,7 +702,9 @@
         if (c.description) {
           const desc = document.createElement("div");
           desc.className = "link-cluster-desc";
-          desc.innerHTML = c.description;
+          if (engine === "kagi" || engine === "exa")
+            desc.textContent = c.description;
+          else desc.innerHTML = safeHtml(c.description);
           item.append(desc);
         }
 
@@ -351,29 +715,32 @@
 
     const article = document.createElement("article");
     article.className = "result web-result";
+    article.dataset.url = cloakedHost ? `https://${cloakedHost}/` : r.url || "";
+    if (cloakedHost) article.dataset.display = r.display_url;
     article.append(content);
 
-    const showThumbFor = [
-      "youtube.com",
-      "amazon.com",
-      "amazon.co.uk",
-      "amazon.ca",
-      "amazon.in",
-      "aliexpress.com",
-      "wikipedia.org",
-    ];
-    if (thumb && showThumbFor.some((d) => urlSource.endsWith(d))) {
+    if (
+      thumb &&
+      pref("ms-thumbs") !== "0" &&
+      (!hasHadWebResult || urlSource.endsWith("wikipedia.org"))
+    ) {
+      const thumbLink = document.createElement("a");
+      thumbLink.href = url;
+      thumbLink.className = "result-thumb-link";
       const thumbImg = document.createElement("img");
-      thumbImg.src = thumb;
       thumbImg.className = "result-thumb";
       thumbImg.alt = "";
       thumbImg.loading = "lazy";
-      thumbImg.onerror = () => thumbImg.remove();
-      article.append(thumbImg);
+      loadThumb(thumbImg, thumbs, () => thumbLink.remove());
+      thumbLink.append(thumbImg);
+      if (!hasHadWebResult) firstWebThumb = { link: thumbLink, src: thumb };
+      article.append(thumbLink);
     }
 
     if (!hasHadWebResult) {
-      const sourceHost = new URL(url).hostname;
+      const sourceHost = URL.canParse(url)
+        ? new URL(url).hostname.replace(/^www\./, "").toLowerCase()
+        : "";
 
       if (sourceHost === "youtube.com" || sourceHost.endsWith(".youtube.com")) {
         const videoIdMatch = url.match(/[?&]v=([^&]+)/);
@@ -387,14 +754,25 @@
           iframe.loading = "lazy";
           iframe.referrerpolicy = "strict-origin-when-cross-origin";
 
+          iframe.title = r.title || "video preview";
           iframe.allowFullscreen = true;
-          document.querySelector("#results-all").append(iframe);
+          article.prepend(iframe);
 
-          article.classList.add("youtube-featured");
+          article.classList.add("youtube-featured", "embedded-result");
 
           iframe.addEventListener("load", () => {
-            const handshake = JSON.stringify({ event: "listening", id: videoId, channel: "widget" });
-            const subscribe = JSON.stringify({ event: "command", func: "addEventListener", args: ["onError"], id: videoId, channel: "widget" });
+            const handshake = JSON.stringify({
+              event: "listening",
+              id: videoId,
+              channel: "widget",
+            });
+            const subscribe = JSON.stringify({
+              event: "command",
+              func: "addEventListener",
+              args: ["onError"],
+              id: videoId,
+              channel: "widget",
+            });
             iframe.contentWindow?.postMessage(handshake, "*");
             iframe.contentWindow?.postMessage(subscribe, "*");
           });
@@ -402,7 +780,11 @@
           const onErrorMessage = (e) => {
             if (e.source !== iframe.contentWindow) return;
             let data;
-            try { data = typeof e.data === "string" ? JSON.parse(e.data) : e.data; } catch { return; }
+            try {
+              data = typeof e.data === "string" ? JSON.parse(e.data) : e.data;
+            } catch {
+              return;
+            }
             if (data?.event !== "onError") return;
             if (![100, 101, 150, 153].includes(data.info)) return;
 
@@ -417,9 +799,10 @@
 
             const probe = new Image();
             probe.onload = () => {
-              fallback.style.backgroundImage = probe.naturalWidth > 120
-                ? `url(${probe.src})`
-                : `url(https://i.ytimg.com/vi/${videoId}/hqdefault.jpg)`;
+              fallback.style.backgroundImage =
+                probe.naturalWidth > 120
+                  ? `url(${probe.src})`
+                  : `url(https://i.ytimg.com/vi/${videoId}/hqdefault.jpg)`;
             };
             probe.onerror = () => {
               fallback.style.backgroundImage = `url(https://i.ytimg.com/vi/${videoId}/hqdefault.jpg)`;
@@ -432,7 +815,10 @@
         }
       }
 
-      if (sourceHost === "polymarket.com" || sourceHost.endsWith(".polymarket.com")) {
+      if (
+        sourceHost === "polymarket.com" ||
+        sourceHost.endsWith(".polymarket.com")
+      ) {
         const eventMatch = url.match(/\/event\/([^/?]+)/);
         if (eventMatch) {
           const eventSlug = eventMatch[1];
@@ -450,7 +836,9 @@
       }
 
       if (
-        ["whatismyipaddress.com","whatismyip.com","showmyip.com"].includes(sourceHost) &&
+        ["whatismyipaddress.com", "whatismyip.com", "showmyip.com"].includes(
+          sourceHost,
+        ) &&
         (u.pathname === "/" || u.pathname === "")
       ) {
         const ipFrame = document.createElement("div");
@@ -458,45 +846,40 @@
         ipFrame.innerHTML = `<p style="margin-top: 0px;color: var(--subtext);margin-bottom: 10px;">your ip is:</p><p class="ip" style="font-size: 21px;margin: 0px;font-variant-numeric: tabular-nums lining-nums;font-weight: 500;">...</p><p style="margin: 0px;margin-top: 6px;font-size: 15px;color: var(--subtext);display: flex;align-items: center;gap: 6px;" class="ipdata">loading data...</p>`;
 
         (async () => {
-          const ip = await (await fetch("https://api.country.is/?fields=city,continent,subdivision,postal,location,asn")).json();
+          const ip = await (
+            await fetch(
+              "https://api.country.is/?fields=city,continent,subdivision,postal,location,asn",
+            )
+          ).json();
 
           ipFrame.querySelector(".ip").innerText = ip.ip;
-          ipFrame.querySelector(".ipdata").innerHTML = `<img src="https://tiagozip.github.io/asn-data/logos/${ip.asn.number}.png" alt="Organization icon" style="width: 20px;height: 20px;border-radius: 4px;"> ${ip.asn.organization} (as${ip.asn.number}) // ${ip.city}, ${ip.country}`;
+          ipFrame.querySelector(".ipdata").innerHTML =
+            `<img src="https://tiagozip.github.io/asn-data/logos/${ip.asn.number}.png" alt="Organization icon" style="width: 20px;height: 20px;border-radius: 4px;"> ${ip.asn.organization} (as${ip.asn.number}) // ${ip.city}, ${ip.country}`;
         })();
 
         document.querySelector("#results-all").append(ipFrame);
       }
-      
-      if (sourceHost === "spotify.com" || sourceHost.endsWith(".spotify.com")) {
-        const spotifyMatch = url.match(/\/(track|album|playlist|episode)\/([a-zA-Z0-9]+)/);
-        if (spotifyMatch) {
-          const [, type, id] = spotifyMatch;
-          const iframe = document.createElement("iframe");
-          iframe.style.cssText = `width:100%;aspect-ratio:560/332;border-radius:.75rem;border:1px solid rgb(49, 50, 68);`;
-          iframe.src = `https://open.spotify.com/embed/${type}/${id}?utm_source=metasearch`;
-          iframe.allow = "autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture";
-          iframe.loading = "lazy";
-          document.querySelector("#results-all").append(iframe);
-          article.classList.add("spotify-featured");
-        }
-      }
-      
+
       if (sourceHost === "codepen.io") {
-        const codepenMatch = url.match(/codepen\.io\/([^\/]+)\/pen\/([^/?]+)/);
+        const codepenMatch = url.match(/codepen\.io\/([^/]+)\/pen\/([^/?]+)/);
         if (codepenMatch) {
           const [, username, penId] = codepenMatch;
           const iframe = document.createElement("iframe");
           iframe.style.cssText = `width:100%;aspect-ratio:560/300;border-radius:6px;border:1px solid rgb(49, 50, 68);`;
           iframe.src = `https://codepen.io/${username}/embed/preview/${penId}?default-tabs=result&height=520`;
-          iframe.allow = "accelerometer; camera; encrypted-media; geolocation; gyroscope; microphone";
+          iframe.allow =
+            "accelerometer; camera; encrypted-media; geolocation; gyroscope; microphone";
           iframe.loading = "lazy";
           iframe.title = "CodePen Embed";
           document.querySelector("#results-all").append(iframe);
           article.classList.add("codepen-featured");
         }
       }
-      
-      if (sourceHost === "music.apple.com" || sourceHost.endsWith(".music.apple.com")) {
+
+      if (
+        sourceHost === "music.apple.com" ||
+        sourceHost.endsWith(".music.apple.com")
+      ) {
         const appleMatch = url.match(/\/(album|playlist|song)\/([^?]+)/);
         if (appleMatch) {
           const fullPath = url.split("music.apple.com")[1];
@@ -511,6 +894,34 @@
       }
     }
 
+    const spotifyMatch =
+      !spotifyShown &&
+      webCount < 5 &&
+      (cloakedHost === "open.spotify.com"
+        ? r.display_url
+            .split("›")
+            .map((c) => c.trim())
+            .join("/")
+            .replace("open.spotify.com", "https://open.spotify.com")
+        : url
+      ).match(
+        /^https:\/\/open\.spotify\.com\/(?:intl-[\w-]+\/)?(track|album|artist|playlist|episode|show)\/([a-zA-Z0-9]{22})/,
+      );
+    if (spotifyMatch) {
+      const [, type, id] = spotifyMatch;
+      spotifyShown = true;
+      const iframe = document.createElement("iframe");
+      iframe.className = `spotify-embed ${type}`;
+      iframe.src = `https://open.spotify.com/embed/${type}/${id}?utm_source=metasearch`;
+      iframe.allow =
+        "autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture";
+      iframe.loading = "lazy";
+      iframe.title = r.title || "spotify player";
+      article.querySelector(".result-thumb-link")?.remove();
+      article.prepend(iframe);
+      article.classList.add("spotify-featured", "embedded-result");
+    }
+    webCount++;
     hasHadWebResult = true;
 
     return article;
@@ -518,41 +929,33 @@
 
   const renderNewsResult = (r) => {
     const favicon = r.meta_url?.favicon || r.profile?.img || "";
-    const siteName = r.profile?.name || r.meta_url?.hostname || "";
+    const siteName =
+      r.profile?.name || r.meta_url?.hostname?.replace(/^www\./, "") || "";
     const title = r.title || "";
-    const age = r.age || "";
+    const age = shortAge(r.age);
     const url = safeUrl(r.url);
-    const thumb = r.thumbnail?.src ? safeUrl(r.thumbnail.src) : "";
+    const thumbs = thumbSources(r.thumbnail);
 
     const card = document.createElement("a");
     card.href = url;
     card.className = "news-card";
 
-    if (thumb) {
+    const placeholder = () => {
+      const box = document.createElement("div");
+      box.className = "news-card-thumb-placeholder";
+      const name = document.createElement("span");
+      name.textContent = siteName;
+      box.append(name);
+      return box;
+    };
+    if (thumbs.length) {
       const img = document.createElement("img");
-      img.src = thumb;
       img.className = "news-card-thumb";
       img.alt = "";
       img.loading = "lazy";
-      img.onerror = () => img.remove();
+      loadThumb(img, thumbs, () => img.replaceWith(placeholder()));
       card.append(img);
-    } else {
-      const img = document.createElement("div");
-      img.src = thumb;
-      img.className = "news-card-thumb-placeholder";
-      img.alt = "";
-      img.loading = "lazy";
-      card.append(img);
-
-      if (favicon) {
-        const faviconImg = document.createElement("img");
-        faviconImg.src = safeUrl(favicon);
-        faviconImg.className = "favicon";
-        faviconImg.alt = "";
-        faviconImg.loading = "lazy";
-        img.append(faviconImg);
-      }
-    }
+    } else card.append(placeholder());
 
     const header = document.createElement("div");
     header.className = "news-card-header";
@@ -596,20 +999,39 @@
   const renderVideoResult = (r, compact = false) => {
     const siteName = r.profile?.name || r.meta_url?.hostname || "";
     const url = safeUrl(r.url);
-    const thumb = r.thumbnail?.src || r.video?.thumbnail?.src || "";
+    const ytId = url.match(
+      /(?:youtube\.com\/(?:watch\?(?:.*&)?v=|shorts\/|embed\/)|youtu\.be\/)([\w-]{11})/,
+    )?.[1];
+    const thumbs = [
+      ...(ytId
+        ? [
+            `https://i.ytimg.com/vi/${ytId}/hq720.jpg`,
+            `https://i.ytimg.com/vi/${ytId}/mqdefault.jpg`,
+          ]
+        : []),
+      ...thumbSources(r.thumbnail, r.video?.thumbnail),
+      ...(/^https:\/\/(?:www\.|m\.)?facebook\.com\//.test(url)
+        ? [`/vthumb?u=${encodeURIComponent(url)}`]
+        : []),
+    ];
+    const thumb = thumbs[0] || "";
     const duration = r.video?.duration || "";
     const creator = r.video?.creator || "";
-    const age = r.age || "";
+    const age = shortAge(r.age);
 
     const thumbContainer = document.createElement("div");
     thumbContainer.className = "video-thumb-container";
 
     if (thumb) {
       const thumbImg = document.createElement("img");
-      thumbImg.src = safeUrl(thumb);
       thumbImg.className = "video-thumb";
       thumbImg.alt = "";
       thumbImg.loading = "lazy";
+      loadThumb(thumbImg, thumbs, () => {
+        const placeholder = document.createElement("div");
+        placeholder.className = "video-thumb-placeholder";
+        thumbImg.replaceWith(placeholder);
+      });
       thumbContainer.append(thumbImg);
     } else {
       const placeholder = document.createElement("div");
@@ -627,7 +1049,9 @@
     const titleEl = document.createElement("a");
     titleEl.href = url;
     titleEl.className = "result-title";
-    titleEl.textContent = r.title || "";
+    const titleText = document.createElement("span");
+    titleText.textContent = r.title || "";
+    titleEl.append(titleText);
 
     const creatorSpan = document.createElement("span");
     creatorSpan.className = "creator";
@@ -640,7 +1064,7 @@
     if (age) {
       const ageSpan = document.createElement("span");
       ageSpan.className = "age";
-      ageSpan.textContent = `· ${age}`;
+      ageSpan.textContent = age;
       videoMeta.append(ageSpan);
     }
 
@@ -656,7 +1080,11 @@
   };
 
   const renderDiscussionResult = (r) => {
-    const forumName = r.data?.forum_name || "";
+    let host = "";
+    try {
+      host = new URL(r.url).hostname.replace(/^www\./, "");
+    } catch {}
+    const forumName = r.data?.forum_name || host || "";
     const title = r.title || "";
     const url = safeUrl(r.url);
     const votes = r.data?.num_votes || 0;
@@ -668,6 +1096,16 @@
     const source = document.createElement("div");
     source.className = "result-source";
 
+    if (host) {
+      const fav = document.createElement("img");
+      fav.className = "favicon";
+      fav.alt = "";
+      fav.loading = "lazy";
+      fav.onerror = () => fav.remove();
+      fav.src = `https://external-content.duckduckgo.com/ip3/${host}.ico`;
+      source.append(fav);
+    }
+
     const forumSpan = document.createElement("span");
     forumSpan.className = "forum-name";
     forumSpan.textContent = forumName;
@@ -676,7 +1114,7 @@
     if (age) {
       const ageSpan = document.createElement("span");
       ageSpan.className = "age";
-      ageSpan.textContent = `· ${age}`;
+      ageSpan.textContent = age;
       source.append(ageSpan);
     }
 
@@ -689,19 +1127,25 @@
     content.className = "result-content";
     content.append(source, titleEl);
 
-    if (question) {
-      const questionEl = document.createElement("p");
-      questionEl.className = "result-desc";
-      questionEl.innerHTML = question;
-      content.append(questionEl);
-    }
+    const thread = document.createElement("div");
+    thread.className = "discussion-thread";
+    const addThreadNode = (text, { muted, html, label }) => {
+      const node = document.createElement("div");
+      node.className = `thread-node${muted ? " muted" : ""}`;
+      const tag = document.createElement("span");
+      tag.className = "thread-label";
+      tag.textContent = label;
+      const p = document.createElement("p");
+      if (html) p.innerHTML = safeHtml(text);
+      else p.textContent = text;
+      node.append(tag, p);
+      thread.append(node);
+    };
 
-    if (topComment) {
-      const commentEl = document.createElement("div");
-      commentEl.className = "top-comment";
-      commentEl.textContent = topComment;
-      content.append(commentEl);
-    }
+    if (question) addThreadNode(question, { html: true, label: "post" });
+    if (topComment)
+      addThreadNode(topComment, { muted: true, label: "top reply" });
+    if (thread.children.length) content.append(thread);
 
     const stats = document.createElement("div");
     stats.className = "discussion-stats";
@@ -729,41 +1173,216 @@
     return article;
   };
 
-  const renderFaqResult = (r) => {
-    const details = document.createElement("details");
-    details.className = "faq-item";
+  const undyne = (() => {
+    let worker;
+    let seq = 0;
+    const pending = new Map();
+    const fail = (err) => {
+      for (const { reject } of pending.values()) reject(err);
+      pending.clear();
+      worker?.terminate();
+      worker = null;
+    };
+    const allowed = () => {
+      const c = navigator.connection;
+      return (
+        typeof Worker === "function" &&
+        !c?.saveData &&
+        c?.type !== "cellular" &&
+        !["slow-2g", "2g", "3g"].includes(c?.effectiveType)
+      );
+    };
+    const start = () => {
+      if (worker || !allowed()) return worker;
+      worker = new Worker("/s/undyne.js", { type: "module" });
+      worker.onmessage = ({ data }) => {
+        const p = pending.get(data.id);
+        pending.delete(data.id);
+        if (data.error) p?.reject(new Error(data.error));
+        else p?.resolve(data.spans);
+      };
+      worker.onerror = (e) => fail(new Error(e.message || "undyne failed"));
+      return worker;
+    };
+    const run = (answer, question) =>
+      new Promise((resolve, reject) => {
+        if (!start()) return resolve([]);
+        const id = ++seq;
+        pending.set(id, { resolve, reject });
+        worker.postMessage({ id, answer, question });
+      });
+    return { start, run };
+  })();
 
-    const summary = document.createElement("summary");
-    summary.className = "faq-question";
-    summary.textContent = r.question || "";
-    details.append(summary);
+  const highlightFaqAnswer = async (el, question) => {
+    if ("highlighted" in el.dataset) return;
+    el.dataset.highlighted = "";
+    const segs = [];
+    let text = "";
+    const walk = (node) => {
+      for (const child of node.childNodes) {
+        if (child.nodeType === Node.TEXT_NODE) {
+          segs.push([child, text.length]);
+          text += child.data;
+          continue;
+        }
+        if (child.nodeName === "BR") {
+          text += "\n";
+          continue;
+        }
+        if (child.nodeName === "SPAN") continue;
+        const block = /^(P|LI|UL|OL)$/.test(child.nodeName);
+        if (block && text && !text.endsWith("\n")) text += "\n";
+        walk(child);
+        if (block && !text.endsWith("\n")) text += "\n";
+      }
+    };
+    walk(el);
+    const words = text.toLowerCase().match(/\p{L}+/gu) || [];
+    const english = words.filter((w) =>
+      /^(the|is|of|and|to|a|in|it|that|for|are|with|as|was|be|on|or|by|can|this)$/.test(
+        w,
+      ),
+    ).length;
+    if (words.length < 6 || english / words.length < 0.12) return;
+
+    const spans = await undyne.run(text, question).catch(() => []);
+    for (const [ri, [b, e]] of spans.toReversed().entries()) {
+      const first = segs.find(([n, s]) => b >= s && b < s + n.data.length);
+      const last = segs.findLast(([n, s]) => e > s && e <= s + n.data.length);
+      if (!first || !last) continue;
+      const range = document.createRange();
+      if (b === first[1]) {
+        let node = first[0];
+        while (
+          /^(STRONG|B|EM|A)$/.test(node.parentNode.nodeName) &&
+          !node.previousSibling
+        ) {
+          node = node.parentNode;
+        }
+        range.setStartBefore(node);
+      } else {
+        range.setStart(first[0], b - first[1]);
+      }
+      if (e === last[1] + last[0].data.length) {
+        let node = last[0];
+        while (
+          /^(STRONG|B|EM|A)$/.test(node.parentNode.nodeName) &&
+          !node.nextSibling
+        ) {
+          node = node.parentNode;
+        }
+        range.setEndAfter(node);
+      } else {
+        range.setEnd(last[0], e - last[1]);
+      }
+      const mark = document.createElement("mark");
+      mark.style.setProperty("--i", spans.length - 1 - ri);
+      mark.append(range.extractContents());
+      range.insertNode(mark);
+    }
+  };
+
+  const renderFaqResult = (r, group) => {
+    const item = document.createElement("div");
+    item.className = "faq-item";
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "faq-question";
+    btn.setAttribute("aria-expanded", "false");
+    const q = document.createElement("span");
+    q.className = "faq-question-text";
+    q.textContent = r.question || "";
+    const icon = document.createElement("span");
+    icon.className = "faq-icon";
+    icon.setAttribute("aria-hidden", "true");
+    btn.append(q, icon);
+
+    const panel = document.createElement("div");
+    panel.className = "faq-panel";
+    panel.hidden = true;
+
+    const inner = document.createElement("div");
+    inner.className = "faq-panel-inner";
 
     const answerDiv = document.createElement("div");
     answerDiv.className = "faq-answer";
-    answerDiv.innerHTML = r.answer || "";
-    details.append(answerDiv);
+    answerDiv.innerHTML = safeHtml(r.answer || "");
+    inner.append(answerDiv);
 
-    const source = document.createElement("div");
+    const source = document.createElement("a");
     source.className = "faq-source";
-
+    source.href = safeUrl(r.url);
     if (r.meta_url?.favicon) {
       const favicon = document.createElement("img");
       favicon.src = safeUrl(r.meta_url.favicon);
       favicon.className = "favicon";
       favicon.alt = "";
       favicon.loading = "lazy";
+      favicon.onerror = () => favicon.remove();
       source.append(favicon);
     }
+    const host = document.createElement("span");
+    host.className = "faq-source-host";
+    host.textContent = r.meta_url?.hostname || r.title || "";
+    const ttl = document.createElement("span");
+    ttl.className = "faq-source-title";
+    ttl.textContent = r.title && r.title !== host.textContent ? r.title : "";
+    source.append(host, ttl);
+    inner.append(source);
+    panel.append(inner);
 
-    const link = document.createElement("a");
-    link.href = safeUrl(r.url);
-    link.className = "faq-source-link";
-    link.textContent = r.meta_url?.hostname || r.title || "";
-    source.append(link);
+    const setOpen = (open) => {
+      item.classList.toggle("open", open);
+      btn.setAttribute("aria-expanded", String(open));
+      const startH = panel.hidden ? 0 : panel.getBoundingClientRect().height;
+      for (const a of panel.getAnimations()) a.cancel();
+      panel.hidden = false;
+      panel.style.height = "auto";
+      panel.style.overflow = "hidden";
+      const endH = open ? panel.getBoundingClientRect().height : 0;
+      if (reducedMotion || startH === endH) {
+        panel.hidden = !open;
+        panel.style.height = "";
+        panel.style.overflow = "";
+        return;
+      }
+      const anim = panel.animate(
+        [
+          { height: `${startH}px`, opacity: open ? 0.4 : 1 },
+          { height: `${endH}px`, opacity: open ? 1 : 0 },
+        ],
+        {
+          duration: open ? 260 : 195,
+          easing: "cubic-bezier(0.23, 1, 0.32, 1)",
+          fill: "both",
+        },
+      );
+      anim.finished
+        .then(() => {
+          panel.hidden = !open;
+          panel.style.height = "";
+          panel.style.overflow = "";
+          anim.cancel();
+        })
+        .catch(() => {});
+    };
 
-    details.append(source);
+    btn.addEventListener("click", () => {
+      const open = !item.classList.contains("open");
+      if (open && group.current && group.current !== item) {
+        group.current.__setOpen(false);
+      }
+      group.current = open ? item : null;
+      setOpen(open);
+      if (open && pref("ms-highlight") !== "0")
+        highlightFaqAnswer(answerDiv, r.question || "");
+    });
+    item.__setOpen = setOpen;
 
-    return details;
+    item.append(btn, panel);
+    return item;
   };
 
   const renderFaqSection = (faq) => {
@@ -776,23 +1395,110 @@
     heading.textContent = "people also ask";
     section.append(heading);
 
-    for (const item of faq.results.slice(0, 5)) {
-      section.append(renderFaqResult(item));
+    const list = document.createElement("div");
+    list.className = "faq-list";
+    const group = { current: null };
+    for (const type of ["pointerover", "focusin"]) {
+      list.addEventListener(
+        type,
+        () => {
+          if (pref("ms-highlight") !== "0") undyne.start();
+        },
+        { once: true },
+      );
     }
+    for (const item of faq.results.slice(0, 5)) {
+      list.append(renderFaqResult(item, group));
+    }
+    section.append(list);
 
     return section;
   };
 
+  const isEntity = (info) =>
+    !info?.sidebar &&
+    info?.attributes?.length >= 3 &&
+    info.images?.length > 0 &&
+    !info.data?.answer &&
+    !info.data?.suggestedAnswers?.length;
+
   const renderInfobox = (infobox) => {
     if (!infobox?.results?.length) return null;
     const info = infobox.results[0];
+    const entity = isEntity(info);
+    const attachScrollbar = (card, scroller, onDragStart) => {
+      const track = document.createElement("div");
+      track.className = "entity-osb";
+      const thumb = document.createElement("div");
+      thumb.className = "entity-osb-thumb";
+      track.append(thumb);
+      card.append(track);
+      let hideTimer;
+      let thumbH = 0;
+      const sync = () => {
+        const max = scroller.scrollHeight - scroller.clientHeight;
+        card.classList.toggle("at-end", scroller.scrollTop >= max - 2);
+        card.classList.toggle("scrolled", scroller.scrollTop > 2);
+        track.hidden = max <= 0;
+        if (max <= 0) return;
+        track.style.top = `${scroller.offsetTop + 4}px`;
+        track.style.height = `${scroller.clientHeight - 16}px`;
+        const trackH = scroller.clientHeight - 16;
+        thumbH = Math.max(
+          24,
+          (trackH * scroller.clientHeight) / scroller.scrollHeight,
+        );
+        thumb.style.height = `${thumbH}px`;
+        thumb.style.translate = `0 ${((trackH - thumbH) * scroller.scrollTop) / max}px`;
+      };
+      const flash = () => {
+        track.classList.add("on");
+        clearTimeout(hideTimer);
+        hideTimer = setTimeout(() => track.classList.remove("on"), 900);
+      };
+      scroller.addEventListener(
+        "scroll",
+        () => {
+          sync();
+          flash();
+        },
+        { passive: true },
+      );
+      card.addEventListener("pointerenter", () => {
+        sync();
+        flash();
+      });
+      thumb.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        thumb.setPointerCapture(e.pointerId);
+        track.classList.add("drag");
+        onDragStart?.();
+        const startY = e.clientY;
+        const startTop = scroller.scrollTop;
+        const move = (ev) => {
+          const max = scroller.scrollHeight - scroller.clientHeight;
+          scroller.scrollTop =
+            startTop +
+            ((ev.clientY - startY) * max) /
+              (scroller.clientHeight - 16 - thumbH || 1);
+        };
+        const up = () => {
+          track.classList.remove("drag");
+          thumb.removeEventListener("pointermove", move);
+          thumb.removeEventListener("pointerup", up);
+        };
+        thumb.addEventListener("pointermove", move);
+        thumb.addEventListener("pointerup", up);
+      });
+      new ResizeObserver(sync).observe(scroller);
+      return track;
+    };
     const desc = info.description || "";
-    const longDesc = info.long_desc || "";
+    const longDesc = (entity && info.extract) || info.long_desc || "";
     const profiles = info.profiles || [];
 
-
     const box = document.createElement("div");
-    box.className = "infobox";
+    box.className = entity ? "infobox entity" : "infobox";
 
     const header = document.createElement("div");
     header.className = "infobox-header";
@@ -802,7 +1508,14 @@
 
     const titleEl = document.createElement("h2");
     titleEl.className = "infobox-title";
-    titleEl.innerHTML = info.title.replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+    const titleLink = document.createElement("a");
+    titleLink.href = safeUrl(info.url);
+    titleLink.target = "_blank";
+    titleLink.rel = "noopener";
+    titleLink.innerHTML = info.title
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;");
+    titleEl.append(titleLink);
     headerLeft.append(titleEl);
 
     if (desc) {
@@ -814,33 +1527,104 @@
         if (rating.ratingValue) {
           const ratingEl = document.createElement("span");
           ratingEl.className = "infobox-rating";
-          ratingEl.textContent = `★ ${rating.ratingValue}${rating.bestRating ? `/${rating.bestRating}` : ""}`;
+          ratingEl.innerHTML =
+            '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M8.243 7.34l-6.38 .925l-.113 .023a1 1 0 0 0 -.44 1.684l4.622 4.499l-1.09 6.355l-.013 .11a1 1 0 0 0 1.464 .944l5.706 -3l5.693 3l.1 .046a1 1 0 0 0 1.352 -1.1l-1.091 -6.355l4.624 -4.5l.078 -.085a1 1 0 0 0 -.633 -1.62l-6.38 -.926l-2.852 -5.78a1 1 0 0 0 -1.794 0l-2.853 5.78z"/></svg>';
+          ratingEl.append(
+            `${rating.ratingValue}${rating.bestRating ? `/${rating.bestRating}` : ""}`,
+          );
           descEl.append(" ", ratingEl);
         }
       }
       headerLeft.append(descEl);
     }
 
-    if (longDesc) {
+    if (longDesc && entity) {
+      const sentences = longDesc.trim().split(/(?<=[.!?])\s+(?=[\p{Lu}"“(])/u);
+      const kept = sentences;
+      const esc = (t) =>
+        t
+          .replaceAll("&", "&amp;")
+          .replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;");
+      const dimAsides = (t) =>
+        esc(t).replace(
+          /\([^()]{3,}\)/g,
+          (m) => `<span class="entity-dim">${m}</span>`,
+        );
+      const lead = dimAsides(kept[0]).replace(
+        /^([^,(]{2,80}?)(?=\s+(?:<span class="entity-dim">[^<]*<\/span>\s+)?(?:is|was|are|were)\b)/,
+        "<strong>$1</strong>",
+      );
+      const longDescEl = document.createElement("div");
+      longDescEl.className = "infobox-long-desc";
+      const leadEl = document.createElement("p");
+      leadEl.innerHTML = lead;
+      longDescEl.append(leadEl);
+      let lastEl = leadEl;
+      if (kept.length > 1) {
+        lastEl = document.createElement("p");
+        lastEl.innerHTML = dimAsides(kept.slice(1).join(" "));
+        longDescEl.append(lastEl);
+      }
+      if (safeUrl(info.url) !== "#") {
+        let host = "";
+        try {
+          host = new URL(info.url).hostname.replace(/^(www|[a-z]{2,3})\./, "");
+        } catch {}
+        const more = document.createElement("a");
+        more.className = "entity-read-more";
+        more.href = safeUrl(info.url);
+        more.target = "_blank";
+        more.rel = "noopener";
+        more.textContent = host;
+        lastEl.append(" ", more);
+      }
+      longDescEl.tabIndex = 0;
+      headerLeft.append(longDescEl);
+      attachScrollbar(headerLeft, longDescEl);
+      const fit = () => {
+        headerLeft.classList.remove("fits");
+        const over = longDescEl.scrollHeight - longDescEl.clientHeight;
+        headerLeft.classList.toggle("fits", over <= 40);
+      };
+      let fitWidth = 0;
+      new ResizeObserver(([e]) => {
+        if (e.contentRect.width === fitWidth) return;
+        fitWidth = e.contentRect.width;
+        fit();
+      }).observe(longDescEl);
+      document.fonts?.ready.then(fit);
+    } else if (longDesc) {
+      let txt = longDesc.trim();
+      const MAX = entity ? 560 : 280;
+      if (txt.length > MAX) {
+        const slice = txt.slice(0, MAX);
+        const m = slice.match(/^[\s\S]*[.!?](?=\s|$)/);
+        txt =
+          m && m[0].length >= MAX * 0.5
+            ? m[0].trim()
+            : `${slice.slice(0, slice.lastIndexOf(" ")).trim()}…`;
+      }
       const longDescEl = document.createElement("p");
       longDescEl.className = "infobox-long-desc";
-      longDescEl.textContent = longDesc;
+      longDescEl.textContent = txt;
       headerLeft.append(longDescEl);
     }
 
-    const moreLink = document.createElement("a");
-    moreLink.href = info.url;
-    moreLink.target = "_blank";
-    moreLink.rel = "noopener";
-    moreLink.textContent = new URL(info.url).hostname;
-    moreLink.className = "infobox-learnmore";
-    headerLeft.append(moreLink);
-
     header.append(headerLeft);
 
-    renderInfoboxImagesAsync(info.images, box, header);
+    renderInfoboxImagesAsync(info.images, box, header, info.url, entity);
 
     box.append(header);
+
+    if (entity) {
+      const head = document.createElement("div");
+      head.className = "entity-head";
+      head.append(titleEl);
+      const sub = headerLeft.querySelector(".infobox-desc");
+      if (sub) head.append(sub);
+      box.prepend(head);
+    }
 
     if (info.data?.answer || info.data?.suggestedAnswers?.length) {
       const questionEl = document.createElement("div");
@@ -850,7 +1634,7 @@
         const answerEl = document.createElement("div");
         answerEl.className = "infobox-answer";
         answerEl.classList.add("selected-answer");
-        answerEl.innerHTML = info.data.answer.text;
+        answerEl.innerHTML = safeHtml(info.data.answer.text);
 
         const upvoteEl = document.createElement("span");
         upvoteEl.className = "title";
@@ -863,11 +1647,11 @@
         if (answer.text === info.data.answer?.text) return;
         const answerEl = document.createElement("div");
         answerEl.className = "infobox-answer";
-        answerEl.innerHTML = answer.text;
+        answerEl.innerHTML = safeHtml(answer.text);
 
         const upvoteEl = document.createElement("span");
         upvoteEl.className = "title";
-        upvoteEl.innerHTML = `<b>${answer.author}</b> <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icons-tabler-outline icon-tabler-chevron-up"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M6 15l6 -6l6 6" /></svg> ${answer.upvoteCount || 0}`;
+        upvoteEl.innerHTML = `<b>${safeHtml(String(answer.author ?? ""))}</b> <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icons-tabler-outline icon-tabler-chevron-up"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M6 15l6 -6l6 6" /></svg> ${answer.upvoteCount || 0}`;
         answerEl.prepend(upvoteEl);
         questionEl.append(answerEl);
       });
@@ -881,6 +1665,14 @@
           const or = copyBtn.innerHTML;
 
           navigator.clipboard.writeText(block.textContent || "");
+          if (!reducedMotion)
+            copyBtn.animate(
+              [{ transform: "scale(0.85)" }, { transform: "scale(1)" }],
+              {
+                duration: 220,
+                easing: "cubic-bezier(0.23, 1, 0.32, 1)",
+              },
+            );
           copyBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icons-tabler-outline icon-tabler-check"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M5 12l5 5l10 -10" /></svg>`;
           setTimeout(() => {
             copyBtn.innerHTML = or;
@@ -898,15 +1690,14 @@
       showMore.classList.add("sticky");
       showMore.textContent = "show more";
       showMore.onclick = () => {
-        questionEl.classList.toggle("expanded");
-        showMore.textContent = questionEl.classList.contains("expanded")
-          ? "show less"
-          : "show more";
+        animateResize(questionEl, () => {
+          const expanded = questionEl.classList.toggle("expanded");
+          showMore.textContent = expanded ? "show less" : "show more";
+        });
       };
       box.append(showMore);
 
       setTimeout(async () => {
-        console.log(questionEl.scrollHeight);
         if (questionEl.scrollHeight < 480) {
           showMore.remove();
           questionEl.classList.add("expanded");
@@ -921,7 +1712,79 @@
       }, 1);
     }
 
-    const hasAttrs = info.attributes?.length;
+    const attrLink = (text) => {
+      const a = document.createElement("a");
+      a.className = "infobox-attr-link";
+      a.href = safeUrl(/^https?:\/\//i.test(text) ? text : `https://${text}`);
+      a.target = "_blank";
+      a.rel = "noopener";
+      const label = text
+        .replace(/^https?:\/\/(www\.)?/i, "")
+        .replace(/\/$/, "");
+      for (const [n, part] of label.split("/").entries()) {
+        if (n) a.append("/", document.createElement("wbr"));
+        a.append(part);
+      }
+      a.insertAdjacentHTML(
+        "beforeend",
+        '<svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 15l6 -6"/><path d="M11 6l.463 -.536a5 5 0 0 1 7.071 7.072l-.534 .464"/><path d="M13 18l-.397 .534a5.068 5.068 0 0 1 -7.127 0a4.972 4.972 0 0 1 0 -7.071l.524 -.463"/></svg>',
+      );
+      return a;
+    };
+
+    let attrList = info.attributes || [];
+    if (entity && info.facts?.length) {
+      const isHead = (a) => a?.[0]?.includes("<strong>");
+      const start = attrList.findIndex(
+        (a) => isHead(a) && /personal/i.test(a[0]),
+      );
+      let end = attrList.findIndex((a, i) => i > start && isHead(a));
+      if (end < 0) end = attrList.length;
+      const rest =
+        start > -1
+          ? [...attrList.slice(0, start), ...attrList.slice(end)]
+          : attrList;
+      const personal = new Map(
+        start > -1
+          ? attrList
+              .slice(start + 1, end)
+              .filter((a) => a?.[1] != null)
+              .map((a) => [String(a[0]).toLowerCase(), a[1]])
+          : [],
+      );
+      const fromWikipedia = {
+        "political party": "party",
+        spouse: "spouse",
+        education: ["education", "alma mater"],
+        children: "children",
+        occupation: "occupation",
+      };
+      attrList = [
+        ...info.facts.map(([k, v]) => [
+          k,
+          [fromWikipedia[k.toLowerCase()]]
+            .flat()
+            .map((key) => personal.get(key))
+            .find(Boolean) ?? v,
+        ]),
+        ...rest,
+      ];
+    } else if (entity) {
+      const isHead = (a) => a?.[0]?.includes("<strong>");
+      const start = attrList.findIndex(
+        (a) => isHead(a) && /personal/i.test(a[0]),
+      );
+      if (start > -1) {
+        let end = attrList.findIndex((a, i) => i > start && isHead(a));
+        if (end < 0) end = attrList.length;
+        attrList = [
+          ...attrList.slice(start + 1, end),
+          ...attrList.slice(0, start),
+          ...attrList.slice(end),
+        ];
+      }
+    }
+    const hasAttrs = attrList.length;
     if (hasAttrs || profiles.length) {
       const attrsContainer = document.createElement("div");
       attrsContainer.className = "infobox-attrs-container";
@@ -929,18 +1792,18 @@
       const dl = document.createElement("dl");
       dl.className = "infobox-attrs";
 
-      const VISIBLE_COUNT = 6;
-      const hasHidden = hasAttrs && info.attributes.length > VISIBLE_COUNT;
+      const VISIBLE_COUNT = entity ? Number.POSITIVE_INFINITY : 6;
+      const hasHidden = hasAttrs && attrList.length > VISIBLE_COUNT;
 
       if (hasAttrs) {
-        for (let i = 0; i < info.attributes.length; i++) {
-          const attr = info.attributes[i];
+        for (let i = 0; i < attrList.length; i++) {
+          const attr = attrList[i];
           if (Array.isArray(attr) && attr.length >= 2) {
             const isHeader = attr[0]?.includes("<strong>");
             if (isHeader) {
               const dt = document.createElement("dt");
               dt.className = "infobox-attr-header";
-              dt.innerHTML = attr[0];
+              dt.innerHTML = safeHtml(attr[0]);
               if (i >= VISIBLE_COUNT) dt.classList.add("hidden");
               dl.append(dt);
             } else if (attr[1] !== null) {
@@ -951,7 +1814,12 @@
               const dt = document.createElement("dt");
               dt.textContent = attr[0];
               const dd = document.createElement("dd");
-              const val = String(attr[1]).trim();
+              let val = String(attr[1]).trim();
+              const inline = !attr[0] && /^([^:]{2,30}):\s+(.+)$/.exec(val);
+              if (inline) {
+                dt.textContent = inline[1];
+                val = inline[2];
+              }
               if (/^https?:\/\/\S+$/.test(val)) {
                 const img = document.createElement("img");
                 img.src = safeUrl(val);
@@ -959,11 +1827,21 @@
                 img.className = "infobox-attr-img";
                 img.loading = "lazy";
                 img.onerror = () => {
-                  dd.textContent = val;
+                  dd.replaceChildren(attrLink(val));
                 };
                 dd.append(img);
+              } else if (
+                /^(?:https?:\/\/|www\.)\S+$|^(?:[a-z0-9-]+\.)+[a-z]{2,}(?:\/\S+|\.?$)/i.test(
+                  val,
+                ) &&
+                (/^(?:https?:\/\/|www\.)|\//i.test(val) ||
+                  /\.(?:com|org|net|io|dev|app|co|gov|edu|tv|me|ai|uk|de|fr|jp)$/.test(
+                    val,
+                  ))
+              ) {
+                dd.append(attrLink(val));
               } else {
-                dd.innerHTML = attr[1];
+                dd.innerHTML = safeHtml(attr[1]);
               }
               row.append(dt, dd);
               dl.append(row);
@@ -975,9 +1853,9 @@
       if (profiles.length) {
         const profilesSection = document.createElement("div");
         profilesSection.className = "infobox-profiles";
-        if (hasHidden) profilesSection.classList.add("hidden");
+        if (hasHidden && !entity) profilesSection.classList.add("hidden");
 
-        for (const profile of profiles) {
+        for (const profile of entity ? profiles.slice(0, 6) : profiles) {
           const link = document.createElement("a");
           link.className = "infobox-profile";
           link.href = profile.url;
@@ -994,25 +1872,280 @@
             img.onerror = () => img.remove();
             link.append(img);
           }
+          if (entity) {
+            const name = profile.name || profile.long_name || "";
+            link.setAttribute("aria-label", name);
+            link.title = name;
+            link.dataset.brand = name
+              .toLowerCase()
+              .replace(/^twitter$/, "x")
+              .replace(/[^a-z0-9]/g, "");
+          }
 
           profilesSection.append(link);
         }
-        dl.append(profilesSection);
+        if (entity) {
+          headerLeft.append(profilesSection);
+          import("/s/brand-icons.js")
+            .then(({ default: icons }) => {
+              for (const link of profilesSection.querySelectorAll(
+                ".infobox-profile",
+              )) {
+                const shape = icons[link.dataset.brand] || icons.world;
+                link.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${shape}</svg>`;
+              }
+            })
+            .catch(() => {});
+        } else dl.append(profilesSection);
       }
 
-      if (hasHidden) {
+      let entityToggle;
+      if (hasHidden || entity) {
         const toggleBtn = document.createElement("button");
         toggleBtn.className = "infobox-toggle";
-        toggleBtn.textContent = "show more";
+        const moreLabel = entity ? "show all details" : "show more";
+        const lessLabel = entity ? "show fewer details" : "show less";
+        if (entity) {
+          toggleBtn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6l6 -6"/></svg>`;
+          toggleBtn.setAttribute("aria-label", moreLabel);
+        } else toggleBtn.textContent = moreLabel;
+        toggleBtn.setAttribute("aria-expanded", "false");
+        let toggleSeq = 0;
         toggleBtn.onclick = () => {
-          const isExpanded = attrsContainer.classList.toggle("expanded");
-          toggleBtn.textContent = isExpanded ? "show less" : "show more";
+          const expanded = !attrsContainer.classList.contains("expanded");
+          if (entity)
+            toggleBtn.setAttribute(
+              "aria-label",
+              expanded ? lessLabel : moreLabel,
+            );
+          else toggleBtn.textContent = expanded ? lessLabel : moreLabel;
+          toggleBtn.setAttribute("aria-expanded", String(expanded));
+          if (entity) {
+            const from = attrsContainer.getBoundingClientRect().height;
+            attrsContainer.style.height = "";
+            attrsContainer.classList.remove("expanded", "floating");
+            const rest = attrsContainer.getBoundingClientRect().height;
+            const full = dl.scrollHeight + rest - dl.clientHeight;
+            attrsContainer.classList.add("floating");
+            attrsContainer.classList.toggle("expanded", expanded);
+            const to = expanded
+              ? Math.max(rest, Math.min(full, innerHeight * 0.7))
+              : rest;
+            if (expanded) attrsContainer.style.height = `${to}px`;
+            else dl.scrollTo({ top: 0 });
+            const seq = ++toggleSeq;
+            const land = () => {
+              if (
+                seq === toggleSeq &&
+                !attrsContainer.classList.contains("expanded")
+              )
+                attrsContainer.classList.remove("floating");
+            };
+            for (const a of attrsContainer.getAnimations()) a.cancel();
+            if (reducedMotion) return land();
+            attrsContainer
+              .animate([{ height: `${from}px` }, { height: `${to}px` }], {
+                duration: 260,
+                easing: "cubic-bezier(0.23, 1, 0.32, 1)",
+              })
+              .finished.then(land, land);
+            return;
+          }
+          animateResize(
+            attrsContainer,
+            () => attrsContainer.classList.toggle("expanded"),
+            { deferCollapse: true, duration: 200 },
+          );
         };
-        dl.append(toggleBtn);
+        const wrap = document.createElement("div");
+        wrap.className = "infobox-toggle-wrap";
+        wrap.append(toggleBtn);
+        if (entity) entityToggle = wrap;
+        else dl.append(wrap);
       }
 
       attrsContainer.append(dl);
+      if (entity) {
+        attrsContainer.append(entityToggle);
+        dl.tabIndex = 0;
+        const walker = document.createTreeWalker(dl, NodeFilter.SHOW_TEXT);
+        const texts = [];
+        while (walker.nextNode()) {
+          if (walker.currentNode.parentElement.closest("dd"))
+            texts.push(walker.currentNode);
+        }
+        for (const node of texts) {
+          const parts = node.data.split(/(\([^()]+\)|\s?[–—]\s?)/);
+          if (parts.length < 2) continue;
+          node.replaceWith(
+            ...parts.map((part, i) => {
+              if (!(i % 2)) return part;
+              const span = document.createElement("span");
+              span.className = "entity-dim";
+              span.textContent = part;
+              return span;
+            }),
+          );
+        }
+        const track = attachScrollbar(attrsContainer, dl, () => {
+          if (!attrsContainer.classList.contains("expanded"))
+            entityToggle.firstChild.click();
+        });
+        let hoverTimer;
+        attrsContainer.addEventListener("pointerenter", (e) => {
+          if (
+            e.pointerType !== "mouse" ||
+            !matchMedia("(min-width: 961px)").matches ||
+            dl.scrollHeight <= dl.clientHeight
+          )
+            return;
+          hoverTimer = setTimeout(() => {
+            if (!attrsContainer.classList.contains("expanded"))
+              entityToggle.firstChild.click();
+          }, 100);
+        });
+        attrsContainer.addEventListener("pointerleave", () => {
+          clearTimeout(hoverTimer);
+          if (
+            attrsContainer.classList.contains("expanded") &&
+            !track.classList.contains("drag")
+          )
+            entityToggle.firstChild.click();
+        });
+        attrsContainer.addEventListener("keydown", (e) => {
+          if (
+            e.key === "Escape" &&
+            attrsContainer.classList.contains("expanded")
+          )
+            entityToggle.firstChild.click();
+        });
+      }
       box.append(attrsContainer);
+
+      if (hasHidden) {
+        const pinLabelColumn = () => {
+          if (!dl.isConnected) return;
+          dl.style.gridTemplateColumns = "";
+          const expanded = attrsContainer.classList.contains("expanded");
+          if (!expanded) attrsContainer.classList.add("expanded");
+          const label = getComputedStyle(dl).gridTemplateColumns.split(" ")[0];
+          if (!expanded) attrsContainer.classList.remove("expanded");
+          if (label) dl.style.gridTemplateColumns = `${label} 1fr`;
+        };
+        requestAnimationFrame(pinLabelColumn);
+        let resizeTimer;
+        addEventListener("resize", () => {
+          clearTimeout(resizeTimer);
+          resizeTimer = setTimeout(pinLabelColumn, 150);
+        });
+      }
+    }
+
+    if (entity) {
+      box.classList.add("collapsed");
+      const more = document.createElement("button");
+      more.type = "button";
+      more.className = "entity-more";
+      more.textContent = "show more";
+      more.setAttribute("aria-expanded", "false");
+      const label = (open) =>
+        `<span><span class="entity-more-verb">show </span>${open ? "less" : "more"}</span><svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>`;
+      more.innerHTML = label(false);
+      more.onclick = () => {
+        const parts = [
+          box,
+          header.querySelector(".infobox-header-left"),
+        ].filter(Boolean);
+        for (const el of parts)
+          for (const anim of el.getAnimations()) anim.cancel();
+        const top = box.getBoundingClientRect().top;
+        const from = parts.map((el) => el.offsetHeight);
+        const portrait = header.querySelector(".infobox-header-right");
+        if (portrait && box.classList.contains("collapsed"))
+          box.style.setProperty("--side-h", `${portrait.offsetHeight}px`);
+        const open = box.classList.toggle("collapsed") === false;
+        more.innerHTML = label(open);
+        more.setAttribute("aria-expanded", String(open));
+        if (!open && top < 0) scrollBy({ top, behavior: "instant" });
+        if (reducedMotion) return;
+        const timing = {
+          duration: open ? 460 : 340,
+          easing: "cubic-bezier(0.32, 0.72, 0, 1)",
+        };
+        const to = parts.map((el) => el.offsetHeight);
+        parts.forEach((el, n) => {
+          if (to[n] === from[n]) return;
+          el.style.overflow = "clip";
+          el.dataset.anim = "";
+          el.animate(
+            [{ height: `${from[n]}px` }, { height: `${to[n]}px` }],
+            timing,
+          ).finished.then(
+            () => {
+              el.style.overflow = "";
+              delete el.dataset.anim;
+            },
+            () => {},
+          );
+        });
+        if (!open) return;
+        let i = 0;
+        for (const el of box.querySelectorAll(
+          ".infobox-long-desc > :not(:first-child), .infobox-attrs-container",
+        ))
+          el.animate(
+            [
+              { opacity: 0, translate: "0 -4px" },
+              { opacity: 1, translate: "0 0" },
+            ],
+            {
+              duration: 360,
+              delay: 40 + i++ * 30,
+              easing: "cubic-bezier(0.23, 1, 0.32, 1)",
+              fill: "backwards",
+            },
+          );
+      };
+      const profiles = header.querySelector(".infobox-profiles");
+      if (profiles) profiles.append(more);
+      else header.querySelector(".infobox-header-left")?.append(more);
+      new ResizeObserver(() => {
+        if (!box.classList.contains("collapsed")) return;
+        const desc = header.querySelector(".infobox-long-desc");
+        const first = desc?.firstElementChild;
+        const icons = [
+          ...(profiles?.querySelectorAll(".infobox-profile") || []),
+        ];
+        for (const icon of icons) icon.classList.remove("spill");
+        more.hidden = false;
+        if (profiles) {
+          const room = profiles.clientWidth - more.offsetWidth - 8;
+          let used = 0;
+          for (const icon of icons) {
+            used += icon.offsetWidth + 2;
+            icon.classList.toggle("spill", used > room);
+          }
+        }
+        more.hidden =
+          !!first &&
+          first.scrollHeight <= first.clientHeight + 1 &&
+          desc.children.length < 2 &&
+          !box.querySelector(".infobox-attrs-container") &&
+          !profiles?.querySelector(".spill");
+      }).observe(box);
+    }
+
+    if (info.spotify?.id && !spotifyShown) {
+      spotifyShown = true;
+      const { type, id } = info.spotify;
+      const iframe = document.createElement("iframe");
+      iframe.className = `spotify-embed infobox-spotify ${type}`;
+      iframe.src = `https://open.spotify.com/embed/${type}/${encodeURIComponent(id)}?utm_source=metasearch`;
+      iframe.allow =
+        "autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture";
+      iframe.loading = "lazy";
+      iframe.title = `${info.title || "spotify"} on spotify`;
+      box.append(iframe);
     }
 
     return box;
@@ -1067,33 +2200,19 @@
 
   const richCopyBtn = (getText, title = "copy") => {
     const btn = document.createElement("button");
+    btn.type = "button";
     btn.className = "rich-copy-btn";
     btn.title = title;
-    btn.innerHTML = COPY_SVG;
+    btn.setAttribute("aria-label", title);
+    btn.innerHTML = `<span class="rich-copy-icon">${COPY_SVG}</span><span class="rich-copy-icon check">${CHECK_SVG}</span>`;
+    let timer;
     btn.onclick = () => {
-      navigator.clipboard?.writeText(getText());
-      btn.innerHTML = CHECK_SVG;
+      navigator.clipboard?.writeText(getText())?.catch(() => {});
       btn.classList.add("copied");
-      setTimeout(() => {
-        btn.innerHTML = COPY_SVG;
-        btn.classList.remove("copied");
-      }, 1400);
+      clearTimeout(timer);
+      timer = setTimeout(() => btn.classList.remove("copied"), 1400);
     };
     return btn;
-  };
-
-  const weatherIcon = (main) => {
-    const m = (main || "").toLowerCase();
-    if (m.includes("thunder")) return "⛈️";
-    if (m.includes("drizzle")) return "🌦️";
-    if (m.includes("rain")) return "🌧️";
-    if (m.includes("snow") || m.includes("sleet")) return "🌨️";
-    if (m.includes("clear") || m.includes("sun")) return "☀️";
-    if (m.includes("cloud")) return "☁️";
-    if (m.includes("mist") || m.includes("fog") || m.includes("haze") || m.includes("smoke"))
-      return "🌫️";
-    if (m.includes("wind")) return "💨";
-    return "🌡️";
   };
 
   const renderRichResults = (rich) => {
@@ -1104,15 +2223,31 @@
       const section = document.createElement("section");
       section.className = "rich-result";
 
-      if (item.subtype === "calculator" && item.calculator) {
+      if (
+        item.subtype === "calculator" &&
+        item.calculator &&
+        item.calculator.answer != null &&
+        item.calculator.answer !== ""
+      ) {
+        if (document.querySelector("[data-local-calculator]")) continue;
         section.classList.add("rich-calculator");
         const expr = document.createElement("div");
         expr.className = "rich-calc-expr";
         expr.textContent = item.calculator.expression;
         const answer = document.createElement("div");
         answer.className = "rich-calc-answer";
-        answer.textContent = `= ${item.calculator.answer}`;
-        section.append(expr, answer, richCopyBtn(() => String(item.calculator.answer), "copy answer"));
+        const ans = item.calculator.answer;
+        answer.textContent = `= ${
+          typeof ans === "number" &&
+          (ans === 0 || (Math.abs(ans) < 1e15 && Math.abs(ans) >= 1e-6))
+            ? ans.toLocaleString("en", { maximumFractionDigits: 10 })
+            : ans
+        }`;
+        section.append(
+          expr,
+          answer,
+          richCopyBtn(() => String(item.calculator.answer), "copy answer"),
+        );
         frag.append(section);
       } else if (item.subtype === "colorpicker" && item.colorpicker) {
         section.classList.add("rich-colorpicker");
@@ -1134,41 +2269,29 @@
         const info = document.createElement("div");
         info.className = "rich-color-info";
 
+        const rows = ["hex", "rgb", "hsl"].map((name) => {
+          const row = document.createElement("div");
+          row.className = "rich-color-row";
+          const label = document.createElement("span");
+          label.className = "rich-color-label";
+          label.textContent = name;
+          const value = document.createElement("span");
+          value.className = "rich-color-value";
+          const copyBtn = richCopyBtn(() => value.textContent, `copy ${name}`);
+          copyBtn.classList.add("rich-color-copy");
+          row.append(label, value, copyBtn);
+          info.append(row);
+          return value;
+        });
+
         const updateColorDisplay = (color) => {
           const rgb = hexToRgb(color);
           if (!rgb) return;
           const hsl = rgbToHsl(rgb.r, rgb.g, rgb.b);
-
-          info.innerHTML = "";
-          const formats = [
-            { label: "HEX", value: color.toUpperCase() },
-            { label: "RGB", value: `rgb(${rgb.r}, ${rgb.g}, ${rgb.b})` },
-            { label: "HSL", value: `hsl(${hsl.h}, ${hsl.s}%, ${hsl.l}%)` },
-          ];
-
-          for (const fmt of formats) {
-            const row = document.createElement("div");
-            row.className = "rich-color-row";
-            const label = document.createElement("span");
-            label.className = "rich-color-label";
-            label.textContent = fmt.label;
-            const value = document.createElement("span");
-            value.className = "rich-color-value";
-            value.textContent = fmt.value;
-            const copyBtn = document.createElement("button");
-            copyBtn.className = "rich-color-copy";
-            copyBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 9.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z"/><path d="M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1"/></svg>`;
-            copyBtn.title = "Copy";
-            copyBtn.onclick = () => {
-              navigator.clipboard.writeText(fmt.value);
-              copyBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5l10 -10"/></svg>`;
-              setTimeout(() => {
-                copyBtn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 9.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z"/><path d="M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1"/></svg>`;
-              }, 1500);
-            };
-            row.append(label, value, copyBtn);
-            info.append(row);
-          }
+          const [hexEl, rgbEl, hslEl] = rows;
+          hexEl.textContent = color.toUpperCase();
+          rgbEl.textContent = `rgb(${rgb.r}, ${rgb.g}, ${rgb.b})`;
+          hslEl.textContent = `hsl(${hsl.h}, ${hsl.s}%, ${hsl.l}%)`;
         };
 
         colorInput.addEventListener("input", (e) => {
@@ -1182,112 +2305,13 @@
         section.append(pickerContainer, info);
         frag.append(section);
       } else if (item.subtype === "weather" && item.weather) {
+        if (document.querySelector(".rich-weather")) continue;
         section.classList.add("rich-weather");
-        const w = item.weather;
-        const header = document.createElement("div");
-        header.className = "rich-weather-header";
-        const location = document.createElement("div");
-        location.className = "rich-weather-location";
-        location.textContent = [w.location?.name, w.location?.state, w.location?.country]
-          .filter(Boolean)
-          .join(", ");
-        header.append(location);
-
-        if (w.current_weather) {
-          const cw = w.current_weather;
-          const current = document.createElement("div");
-          current.className = "rich-weather-current";
-
-          const icon = document.createElement("span");
-          icon.className = "rich-weather-icon";
-          icon.textContent = weatherIcon(cw.weather?.main || cw.weather?.description);
-
-          const temp = document.createElement("span");
-          temp.className = "rich-weather-temp";
-          temp.textContent = `${Math.round(cw.temp)}°`;
-
-          const info = document.createElement("div");
-          info.className = "rich-weather-info";
-          const desc = document.createElement("span");
-          desc.className = "rich-weather-desc";
-          desc.textContent = cw.weather?.description || cw.weather?.main || "";
-          const feels = document.createElement("span");
-          feels.className = "rich-weather-feels";
-          feels.textContent = `feels like ${Math.round(cw.feels_like)}°`;
-          info.append(desc, feels);
-
-          current.append(icon, temp, info);
-          header.append(current);
-
-          const metrics = [];
-          if (cw.humidity != null) metrics.push(["humidity", `${Math.round(cw.humidity)}%`]);
-          if (cw.wind_speed != null) metrics.push(["wind", `${Math.round(cw.wind_speed)} m/s`]);
-          if (cw.uvi != null) metrics.push(["uv index", Math.round(cw.uvi)]);
-          if (cw.pressure != null) metrics.push(["pressure", `${Math.round(cw.pressure)} hPa`]);
-          if (metrics.length) {
-            const stats = document.createElement("div");
-            stats.className = "rich-weather-metrics";
-            for (const [label, value] of metrics) {
-              const metric = document.createElement("div");
-              metric.className = "rich-weather-metric";
-              metric.innerHTML = `<span class="rich-weather-metric-val">${value}</span><span class="rich-weather-metric-label">${label}</span>`;
-              stats.append(metric);
-            }
-            header.append(stats);
-          }
-        }
-        section.append(header);
-
-        if (w.daily?.length) {
-          const forecast = document.createElement("div");
-          forecast.className = "rich-weather-forecast";
-          for (const day of w.daily.slice(0, 5)) {
-            const dayEl = document.createElement("div");
-            dayEl.className = "rich-weather-day";
-            const dayName = document.createElement("span");
-            dayName.className = "rich-weather-dayname";
-            const d = new Date(day.ts * 1000);
-            const isToday = d.toDateString() === new Date().toDateString();
-            dayName.textContent = isToday
-              ? "today"
-              : d.toLocaleDateString("en", { weekday: "short" });
-            const dayIcon = document.createElement("span");
-            dayIcon.className = "rich-weather-dayicon";
-            dayIcon.textContent = weatherIcon(day.weather?.main);
-            const dayTemp = document.createElement("span");
-            dayTemp.className = "rich-weather-daytemp";
-            const high = day.temperature?.max ?? day.temperature?.day ?? "";
-            const low = day.temperature?.min ?? "";
-            dayTemp.innerHTML =
-              high && low
-                ? `<b>${Math.round(high)}°</b> ${Math.round(low)}°`
-                : `<b>${Math.round(high || low)}°</b>`;
-            const dayDesc = document.createElement("span");
-            dayDesc.className = "rich-weather-daydesc";
-            dayDesc.textContent = day.weather?.main || "";
-            dayEl.append(dayName, dayIcon, dayTemp, dayDesc);
-            forecast.append(dayEl);
-          }
-          section.append(forecast);
-        }
-
-        if (w.alerts?.length) {
-          const alerts = document.createElement("div");
-          alerts.className = "rich-weather-alerts";
-          for (const alert of w.alerts.slice(0, 2)) {
-            const alertEl = document.createElement("div");
-            alertEl.className = "rich-weather-alert";
-            const alertTitle = document.createElement("span");
-            alertTitle.className = "rich-weather-alert-title";
-            alertTitle.textContent = alert.event;
-            const alertTime = document.createElement("span");
-            alertTime.className = "rich-weather-alert-time";
-            alertTime.textContent = alert.start_relative_i18n || "";
-            alertEl.append(alertTitle, alertTime);
-            alerts.append(alertEl);
-          }
-          section.append(alerts);
-        }
+        section.setAttribute("aria-busy", "true");
+        import("/s/weather.js")
+          .then((m) => m.fillWeather(section, item.weather))
+          .catch(() => section.remove())
+          .finally(() => section.removeAttribute("aria-busy"));
         frag.append(section);
       } else if (item.subtype === "timer" && item.timer) {
         section.classList.add("rich-timer");
@@ -1299,15 +2323,24 @@
         const display = document.createElement("div");
         display.className = "rich-timer-display";
 
-        const progressRing = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        const progressRing = document.createElementNS(
+          "http://www.w3.org/2000/svg",
+          "svg",
+        );
         progressRing.setAttribute("class", "progress-ring");
         progressRing.setAttribute("viewBox", "0 0 32 32");
-        const bgCircle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+        const bgCircle = document.createElementNS(
+          "http://www.w3.org/2000/svg",
+          "circle",
+        );
         bgCircle.setAttribute("class", "progress-ring-bg");
         bgCircle.setAttribute("cx", "16");
         bgCircle.setAttribute("cy", "16");
         bgCircle.setAttribute("r", "14");
-        const progressCircle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+        const progressCircle = document.createElementNS(
+          "http://www.w3.org/2000/svg",
+          "circle",
+        );
         progressCircle.setAttribute("class", "progress-ring-circle");
         progressCircle.setAttribute("cx", "16");
         progressCircle.setAttribute("cy", "16");
@@ -1322,7 +2355,7 @@
         const playPauseBtn = document.createElement("button");
         playPauseBtn.className = "rich-timer-btn";
         const resetBtn = document.createElement("button");
-        resetBtn.className = "rich-timer-btn";
+        resetBtn.className = "rich-timer-btn secondary";
         resetBtn.textContent = "reset";
 
         let doNotify;
@@ -1373,7 +2406,11 @@
 
         const ctx = new (window.AudioContext || window.webkitAudioContext)();
 
-        const playTick = ({ freq = 2000, duration = 0.015, volume = 0.12 } = {}) => {
+        const playTick = ({
+          freq = 2000,
+          duration = 0.015,
+          volume = 0.12,
+        } = {}) => {
           const now = ctx.currentTime;
 
           const osc = ctx.createOscillator();
@@ -1468,6 +2505,7 @@
 
         const pause = () => {
           isRunning = false;
+          section.dataset.state = "paused";
           playPauseBtn.textContent = "resume";
           clearInterval(intervalId);
           playTick();
@@ -1523,20 +2561,35 @@
               .toLowerCase()
           );
         };
-        const converted = convertUnit(u.amount, u.from_unit, u.to_unit, u.dimensionality);
+        const converted = convertUnit(
+          u.amount,
+          u.from_unit,
+          u.to_unit,
+          u.dimensionality,
+        );
         const fromDisplay =
-          u.amount === 1 ? formatUnit(u.from_unit) : `${formatUnit(u.from_unit)}s`;
+          u.amount === 1
+            ? formatUnit(u.from_unit)
+            : `${formatUnit(u.from_unit)}s`;
         const toNum = parseFloat(converted.toString().replace(/,/g, ""));
         const toDisplay =
-          Math.abs(toNum) === 1 ? formatUnit(u.to_unit) : `${formatUnit(u.to_unit)}s`;
+          Math.abs(toNum) === 1
+            ? formatUnit(u.to_unit)
+            : `${formatUnit(u.to_unit)}s`;
 
         const result = document.createElement("div");
         result.className = "rich-conversion-result";
         result.innerHTML = `<span class="rich-conversion-from">${u.amount} ${fromDisplay}</span> = <span class="rich-conversion-to">${converted} ${toDisplay}</span>`;
 
-        section.append(result, richCopyBtn(() => String(converted), "copy result"));
+        section.append(
+          result,
+          richCopyBtn(() => String(converted), "copy result"),
+        );
         frag.append(section);
-      } else if (item.subtype === "timezones" && item.timezones?.timezones?.length) {
+      } else if (
+        item.subtype === "timezones" &&
+        item.timezones?.timezones?.length
+      ) {
         section.classList.add("rich-timezones");
         const tzList = document.createElement("div");
         tzList.className = "rich-tz-list";
@@ -1545,20 +2598,35 @@
           tzEl.className = "rich-tz-item";
           const tzTime = document.createElement("span");
           tzTime.className = "rich-tz-time";
-          tzTime.textContent = tz.converted_time?.strftime || "";
+          const raw = (tz.converted_time?.strftime || "").trim();
+          const mer = raw.match(/\s+([AP]M)$/i);
+          tzTime.textContent = mer ? raw.slice(0, mer.index) : raw;
+          if (mer) {
+            const m = document.createElement("span");
+            m.className = "rich-tz-ampm";
+            m.textContent = mer[1].toLowerCase();
+            tzTime.append(m);
+          }
           const tzLoc = document.createElement("span");
           tzLoc.className = "rich-tz-location";
           tzLoc.textContent =
-            tz.converted_time?.city?.name || tz.converted_time?.location || tz.abbreviation;
+            tz.converted_time?.city?.name ||
+            tz.converted_time?.location ||
+            tz.abbreviation;
+          tzLoc.title = tzLoc.textContent;
           const tzOffset = document.createElement("span");
           tzOffset.className = "rich-tz-offset";
-          tzOffset.textContent = tz.converted_time?.utc_diff || tz.utc_offset || "";
+          tzOffset.textContent =
+            tz.converted_time?.utc_diff || tz.utc_offset || "";
           tzEl.append(tzTime, tzLoc, tzOffset);
           tzList.append(tzEl);
         }
         section.append(tzList);
         frag.append(section);
-      } else if (item.subtype === "cryptocurrency" && item.cryptocurrency?.quote) {
+      } else if (
+        item.subtype === "cryptocurrency" &&
+        item.cryptocurrency?.quote
+      ) {
         section.classList.add("rich-crypto");
         const c = item.cryptocurrency;
         const q = c.quote;
@@ -1631,7 +2699,9 @@
           const prices = c.timeseries.ts_price;
           const isUp = prices[prices.length - 1][1] >= prices[0][1];
           const lineColor = isUp ? "#a6e3a1" : "#f38ba8";
-          const fillColor = isUp ? "rgba(166, 227, 161, 0.15)" : "rgba(243, 139, 168, 0.15)";
+          const fillColor = isUp
+            ? "rgba(166, 227, 161, 0.15)"
+            : "rgba(243, 139, 168, 0.15)";
 
           const renderChart = async () => {
             if (!window.Chart) {
@@ -1732,7 +2802,9 @@
         const update = () => {
           current = Math.floor(Date.now() / 1000);
           display.textContent = current.toString();
-          readable.textContent = new Date().toLocaleString();
+          readable.textContent = new Date()
+            .toLocaleString()
+            .replace(/\s?([AP])M\b/, (_, x) => ` ${x.toLowerCase()}m`);
         };
 
         update();
@@ -1741,55 +2813,12 @@
           update();
         }, 1000);
 
-        section.append(display, richCopyBtn(() => String(current), "copy timestamp"), label, readable);
-        frag.append(section);
-      } else if (item.subtype === "currency" && item.currency) {
-        section.classList.add("rich-currency");
-        const c = item.currency;
-
-        const fromCode = c.from_currency_code || "";
-        const toCode = c.to_currency_code || "";
-        const amount = c.amount ?? 1;
-        const converted = c.converted_amount;
-        const rate = c.exchange_rate;
-
-        const result = document.createElement("div");
-        result.className = "rich-currency-result";
-
-        const fromEl = document.createElement("span");
-        fromEl.className = "rich-currency-from";
-        fromEl.textContent = `${amount.toLocaleString()} ${fromCode}`;
-
-        const equals = document.createElement("span");
-        equals.className = "rich-currency-equals";
-        equals.textContent = " = ";
-
-        const toEl = document.createElement("span");
-        toEl.className = "rich-currency-to";
-        toEl.textContent =
-          converted != null
-            ? `${converted.toLocaleString(undefined, { maximumFractionDigits: 2 })} ${toCode}`
-            : "—";
-
-        result.append(fromEl, equals, toEl);
-
-        if (rate != null) {
-          const rateEl = document.createElement("div");
-          rateEl.className = "rich-currency-rate";
-          rateEl.textContent = `1 ${fromCode} = ${rate.toLocaleString(undefined, { maximumFractionDigits: 4 })} ${toCode}`;
-          section.append(result, rateEl);
-        } else {
-          section.append(result);
-        }
-
-        if (converted != null)
-          section.append(
-            richCopyBtn(
-              () => converted.toLocaleString(undefined, { maximumFractionDigits: 2 }),
-              "copy result",
-            ),
-          );
-
+        section.append(
+          display,
+          richCopyBtn(() => String(current), "copy timestamp"),
+          label,
+          readable,
+        );
         frag.append(section);
       } else if (item.subtype === "stopwatch" || item.stopwatch) {
         section.classList.add("rich-stopwatch");
@@ -1809,8 +2838,9 @@
         playPauseBtn.textContent = "start";
 
         const lapResetBtn = document.createElement("button");
-        lapResetBtn.className = "rich-timer-btn";
+        lapResetBtn.className = "rich-timer-btn secondary";
         lapResetBtn.textContent = "reset";
+        section.dataset.state = "idle";
 
         const lapsContainer = document.createElement("div");
         lapsContainer.className = "rich-stopwatch-laps";
@@ -1834,6 +2864,7 @@
 
         const start = () => {
           isRunning = true;
+          section.dataset.state = "running";
           playPauseBtn.textContent = "pause";
           lapResetBtn.textContent = "lap";
           intervalId = setInterval(tick, 10);
@@ -1841,6 +2872,7 @@
 
         const pause = () => {
           isRunning = false;
+          section.dataset.state = "paused";
           playPauseBtn.textContent = "resume";
           lapResetBtn.textContent = "reset";
           clearInterval(intervalId);
@@ -1851,6 +2883,7 @@
           isRunning = false;
           elapsed = 0;
           lapTimes = [];
+          section.dataset.state = "idle";
           playPauseBtn.textContent = "start";
           lapResetBtn.textContent = "reset";
           lapsContainer.innerHTML = "";
@@ -1858,10 +2891,11 @@
         };
 
         const lap = () => {
+          const split = elapsed - (lapTimes.at(-1) ?? 0);
           lapTimes.push(elapsed);
           const lapEl = document.createElement("div");
           lapEl.className = "rich-stopwatch-lap";
-          lapEl.innerHTML = `<b>lap ${lapTimes.length}:</b> <span>${formatTime(elapsed)}</span>`;
+          lapEl.innerHTML = `<b>lap ${lapTimes.length}</b><span class="rich-stopwatch-split">+${formatTime(split)}</span><span>${formatTime(elapsed)}</span>`;
           lapsContainer.prepend(lapEl);
         };
 
@@ -1984,8 +3018,10 @@
         return ((amount * 9) / 5 + 32).toFixed(2);
       if (fromLower === "fahrenheit" && toLower === "celsius")
         return (((amount - 32) * 5) / 9).toFixed(2);
-      if (fromLower === "celsius" && toLower === "kelvin") return (amount + 273.15).toFixed(2);
-      if (fromLower === "kelvin" && toLower === "celsius") return (amount - 273.15).toFixed(2);
+      if (fromLower === "celsius" && toLower === "kelvin")
+        return (amount + 273.15).toFixed(2);
+      if (fromLower === "kelvin" && toLower === "celsius")
+        return (amount - 273.15).toFixed(2);
       if (fromLower === "fahrenheit" && toLower === "kelvin")
         return (((amount - 32) * 5) / 9 + 273.15).toFixed(2);
       if (fromLower === "kelvin" && toLower === "fahrenheit")
@@ -2104,21 +3140,27 @@
     wrap.append(lyricsEl);
     el.append(wrap);
 
-    requestAnimationFrame(() => {
-      if (lyricsEl.scrollHeight <= wrap.clientHeight + 5) {
-        wrap.classList.remove("rich-genius-collapsed");
-        return;
-      }
-      const toggle = document.createElement("button");
-      toggle.type = "button";
-      toggle.className = "rich-genius-toggle";
-      toggle.textContent = "show full lyrics";
-      toggle.onclick = () => {
-        const collapsed = wrap.classList.toggle("rich-genius-collapsed");
-        toggle.textContent = collapsed ? "show full lyrics" : "show less";
-      };
-      el.append(toggle);
-    });
+    if (lyricsEl.scrollHeight <= wrap.clientHeight + 5) {
+      wrap.classList.remove("rich-genius-collapsed");
+      return;
+    }
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "rich-genius-toggle";
+    toggle.textContent = "show full lyrics";
+    toggle.onclick = () => {
+      animateResize(
+        wrap,
+        () => {
+          const collapsed = wrap.classList.toggle("rich-genius-collapsed");
+          toggle.textContent = collapsed ? "show full lyrics" : "show less";
+          toggle.setAttribute("aria-expanded", String(!collapsed));
+        },
+        { duration: 200 },
+      );
+    };
+    toggle.setAttribute("aria-expanded", "false");
+    el.append(toggle);
   };
 
   const showGeniusInstantAnswer = () => {
@@ -2139,40 +3181,442 @@
 
     const placeholder = document.createElement("section");
     placeholder.className = "rich-result rich-genius rich-genius-loading";
-
-    const spinner = document.createElement("div");
-    spinner.className = "rich-genius-spinner";
-    spinner.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M12 3a9 9 0 1 0 9 9"/></svg><span>loading lyrics from genius…</span>`;
-    placeholder.append(spinner);
+    placeholder.setAttribute("aria-busy", "true");
+    placeholder.setAttribute("aria-label", "loading lyrics from genius");
+    placeholder.innerHTML = `<div class="rich-genius-header"><span class="sk rich-genius-art"></span><div class="rich-genius-meta"><span class="sk sk-eyebrow"></span><span class="sk sk-title"></span><span class="sk sk-artist"></span></div></div><div class="rich-genius-sk-lines"><span class="sk sk-line"></span><span class="sk sk-line sk-short"></span><span class="sk sk-line"></span><span class="sk sk-line sk-mid"></span></div>`;
 
     document.getElementById("results-all").prepend(placeholder);
+
+    const dismiss = () => {
+      if (reducedMotion) return placeholder.remove();
+      placeholder.style.overflow = "hidden";
+      placeholder
+        .animate(
+          [
+            { opacity: 1, height: `${placeholder.offsetHeight}px` },
+            {
+              opacity: 0,
+              height: "0px",
+              paddingTop: "0px",
+              paddingBottom: "0px",
+              marginBottom: "0px",
+            },
+          ],
+          { duration: 220, easing: "cubic-bezier(0.23, 1, 0.32, 1)" },
+        )
+        .finished.finally(() => placeholder.remove());
+    };
 
     fetch(`/g?u=${encodeURIComponent(firstResult.url)}`)
       .then((r) => (r.ok ? r.json() : Promise.reject()))
       .then((d) => {
-        if (d?.lyrics) renderGenius(placeholder, d, firstResult.url);
-        else placeholder.remove();
+        if (!d?.lyrics) return dismiss();
+        placeholder.removeAttribute("aria-busy");
+        placeholder.removeAttribute("aria-label");
+        animateResize(
+          placeholder,
+          () => renderGenius(placeholder, d, firstResult.url),
+          { duration: 200 },
+        );
       })
-      .catch(() => placeholder.remove());
+      .catch(dismiss);
+  };
+
+  const quoteTarget = (raw) => {
+    let u;
+    try {
+      u = new URL(raw);
+    } catch {
+      return null;
+    }
+    const host = u.hostname.replace(/^www\./, "");
+    const parts = u.pathname
+      .split("/")
+      .filter(Boolean)
+      .map((p) => {
+        try {
+          return decodeURIComponent(p);
+        } catch {
+          return p;
+        }
+      });
+    const fiat =
+      /^(USD|EUR|GBP|JPY|CHF|CAD|AUD|NZD|CNY|HKD|SEK|NOK|DKK|INR|BRL|MXN|KRW|SGD|ZAR|TRY|PLN)$/;
+    const suffix = {
+      NASDAQ: "",
+      NYSE: "",
+      NYSEARCA: "",
+      NYSEAMERICAN: "",
+      AMEX: "",
+      BATS: "",
+      LON: ".L",
+      ETR: ".DE",
+      FRA: ".F",
+      EPA: ".PA",
+      AMS: ".AS",
+      BIT: ".MI",
+      BME: ".MC",
+      SWX: ".SW",
+      TSE: ".TO",
+      TYO: ".T",
+      HKG: ".HK",
+      ASX: ".AX",
+      NSE: ".NS",
+      BOM: ".BO",
+      KRX: ".KS",
+      STO: ".ST",
+      CPH: ".CO",
+      OSL: ".OL",
+      HEL: ".HE",
+      SGX: ".SI",
+      TPE: ".TW",
+    };
+    const at = (i) => parts[i] || "";
+    const sym = (s) =>
+      /^\^?[A-Z0-9.=-]{1,20}$/i.test(s) ? { s: s.toUpperCase() } : null;
+    const site = (label, target) => (target ? { ...target, label } : null);
+
+    if (host.endsWith("finance.yahoo.com") && at(0) === "quote")
+      return site("Yahoo Finance", sym(at(1)));
+    if (host === "robinhood.com") {
+      const i = parts.indexOf("stocks");
+      if (i >= 0) return site("Robinhood", sym(at(i + 1)));
+      const c = parts.indexOf("crypto");
+      if (c >= 0 && at(c + 1))
+        return site("Robinhood", sym(`${at(c + 1)}-USD`));
+      return null;
+    }
+    if (host === "google.com" && at(0) === "finance" && at(1) === "quote") {
+      const [code, exch] = at(2).split(":");
+      if (exch)
+        return exch in suffix
+          ? site("Google Finance", sym(`${code}${suffix[exch]}`))
+          : null;
+      const [a, b] = code.split("-");
+      if (!b) return null;
+      return site(
+        "Google Finance",
+        sym(fiat.test(a) && fiat.test(b) ? `${a}${b}=X` : code),
+      );
+    }
+    if (host === "cnbc.com" && at(0) === "quotes" && !at(1).startsWith("."))
+      return site("CNBC", sym(at(1)));
+    if (host === "marketwatch.com" && at(0) === "investing") {
+      const kind = at(1);
+      const code = at(2).toUpperCase();
+      if (kind === "stock" || kind === "fund")
+        return site("MarketWatch", sym(code));
+      if (kind === "cryptocurrency" && /^[A-Z]+USD$/.test(code))
+        return site("MarketWatch", sym(`${code.slice(0, -3)}-USD`));
+      if (kind === "currency" && /^[A-Z]{6}$/.test(code))
+        return site("MarketWatch", sym(`${code}=X`));
+      return null;
+    }
+    if (
+      host === "nasdaq.com" &&
+      at(0) === "market-activity" &&
+      ["stocks", "etf"].includes(at(1))
+    )
+      return site("Nasdaq", sym(at(2)));
+    if (host === "stockanalysis.com" && ["stocks", "etf"].includes(at(0)))
+      return site("Stock Analysis", sym(at(1)));
+    if (host === "tradingview.com" && at(0) === "symbols") {
+      const [exch, code] = at(1).split("-");
+      return code && exch in suffix
+        ? site("TradingView", sym(`${code}${suffix[exch]}`))
+        : null;
+    }
+    const coin = (slug, label) =>
+      /^[a-z0-9-]{2,40}$/.test(slug) ? { n: slug, label } : null;
+    if (host === "kraken.com" && at(0) === "prices")
+      return coin(at(1), "Kraken");
+    if (host === "binance.com" && parts.includes("price"))
+      return coin(at(parts.indexOf("price") + 1), "Binance");
+    if (host === "coinbase.com" && at(0) === "price")
+      return coin(at(1), "Coinbase");
+    if (host === "coinmarketcap.com" && at(0) === "currencies")
+      return coin(at(1), "CoinMarketCap");
+    if (host === "coingecko.com" && parts.includes("coins"))
+      return coin(at(parts.indexOf("coins") + 1), "CoinGecko");
+    return null;
+  };
+
+  const showQuoteInstantAnswer = () => {
+    const web = data.results?.web?.results || [];
+    let hit = null;
+    for (const r of web.slice(0, 3)) {
+      const t = r?.url && quoteTarget(r.url);
+      if (t) {
+        hit = { ...t, url: r.url };
+        break;
+      }
+    }
+    const tag = currentQuery?.trim().match(/^\$([A-Za-z][A-Za-z.]{0,6})$/)?.[1];
+    if (!hit && tag) hit = { s: tag.toUpperCase() };
+    if (!hit) return;
+
+    const section = document.createElement("section");
+    section.className = "rich-result rich-quote qt-loading";
+    section.setAttribute("aria-busy", "true");
+    section.setAttribute("aria-label", "loading price");
+    section.innerHTML = `<div class="qt-head"><span class="sk qt-sk-logo"></span><div class="qt-id"><span class="sk sk-title"></span><span class="sk sk-eyebrow"></span></div></div><span class="sk qt-sk-price"></span><span class="sk qt-sk-chart"></span>`;
+    document.getElementById("results-all").prepend(section);
+
+    const dismiss = () => {
+      if (reducedMotion) return section.remove();
+      section.style.overflow = "hidden";
+      section
+        .animate(
+          [
+            { opacity: 1, height: `${section.offsetHeight}px` },
+            {
+              opacity: 0,
+              height: "0px",
+              paddingTop: "0px",
+              paddingBottom: "0px",
+              marginBottom: "0px",
+            },
+          ],
+          { duration: 220, easing: "cubic-bezier(0.23, 1, 0.32, 1)" },
+        )
+        .finished.finally(() => section.remove());
+    };
+
+    const qs = hit.s
+      ? `s=${encodeURIComponent(hit.s)}`
+      : `n=${encodeURIComponent(hit.n)}`;
+    Promise.all([
+      fetch(`/q?${qs}&r=1d`).then((r) => (r.ok ? r.json() : Promise.reject())),
+      import("/s/quote.js"),
+    ])
+      .then(([q, m]) => {
+        if (!q?.points?.length) return dismiss();
+        section.removeAttribute("aria-busy");
+        section.setAttribute("aria-label", `${q.name} price`);
+        document.querySelector(".rich-crypto")?.remove();
+        animateResize(
+          section,
+          () => {
+            section.classList.remove("qt-loading");
+            m.fillQuote(section, q, {
+              source: hit.url,
+              sourceLabel: hit.label,
+            });
+          },
+          { duration: 240 },
+        );
+      })
+      .catch(dismiss);
+  };
+
+  let ccSeq = 0;
+  const copyCheck = () => {
+    const id = `cc${ccSeq++}`;
+    return `<svg class="cc" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><mask id="${id}" maskUnits="userSpaceOnUse"><rect class="cc-mask-bg" fill="#fff" stroke="none"/><rect fill="#000" stroke="#000" stroke-width="4.2"/></mask><rect class="cc-back" mask="url(#${id})"/><rect/><path class="cc-tick" d="M8.5 12.3L11.1 14.9L15.5 9.7" pathLength="1"/></svg>`;
+  };
+  const DOWNLOAD_SVG = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2 -2v-2"/><path d="M7 11l5 5l5 -5"/><path d="M12 4l0 12"/></svg>`;
+
+  const copyButton = (label, copy) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "w-btn media-btn";
+    btn.innerHTML = `${copyCheck()}<span class="swap-label"><span></span><span>copied</span></span>`;
+    btn.querySelector(".swap-label > span").textContent = label;
+    const alt = btn.querySelector(".swap-label > span:last-child");
+    let timer;
+    const reset = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => btn.classList.remove("copied", "swapped"), 1500);
+    };
+    btn.onclick = () =>
+      Promise.resolve(copy())
+        .then(() => {
+          alt.textContent = "copied";
+          btn.classList.add("copied", "swapped");
+          reset();
+        })
+        .catch(() => {
+          alt.textContent = "failed";
+          btn.classList.add("swapped");
+          reset();
+        });
+    return btn;
+  };
+
+  const renderFileCard = (file) => {
+    const proxied = (u) => `/wf?u=${encodeURIComponent(u)}`;
+    const svg = file.mime === "image/svg+xml";
+    const section = document.createElement("section");
+    section.className = "rich-result media-card";
+    const stage = document.createElement("div");
+    stage.className = "media-stage";
+    const img = document.createElement("img");
+    img.className = "media-img";
+    img.alt = file.name.replace(/\.\w+$/, "");
+    img.decoding = "async";
+    if (file.width && file.height) {
+      img.width = file.width;
+      img.height = file.height;
+      img.style.setProperty("--ar", file.width / file.height);
+      if (!svg) img.style.setProperty("--nw", `${file.width}px`);
+    }
+    img.src = proxied(svg ? file.url : file.thumb);
+    stage.append(img);
+
+    const meta = document.createElement("div");
+    meta.className = "media-meta";
+    const name = document.createElement("div");
+    name.className = "w-title media-name";
+    const [, base, ext] = /^(.*?)(\.\w+)?$/.exec(file.name);
+    const extEl = document.createElement("span");
+    extEl.className = "media-ext";
+    extEl.textContent = ext || "";
+    name.append(base, extEl);
+    name.title = file.name;
+    const sub = document.createElement("div");
+    sub.className = "media-sub";
+    const kb = file.size / 1024;
+    sub.textContent = [
+      file.width &&
+        `${file.width.toLocaleString()} × ${file.height.toLocaleString()}`,
+      file.size &&
+        (kb < 1024
+          ? `${Math.max(1, Math.round(kb))} KB`
+          : `${(kb / 1024).toFixed(1)} MB`),
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    meta.append(name, sub);
+
+    const actions = document.createElement("div");
+    actions.className = "w-btn-row media-actions";
+    const grab = () =>
+      fetch(proxied(file.url)).then((r) =>
+        r.ok ? r : Promise.reject(r.status),
+      );
+    const dl = document.createElement("a");
+    dl.className = "w-btn media-btn";
+    dl.href = proxied(file.url);
+    dl.download = file.name.replaceAll(" ", "_");
+    dl.innerHTML = `${DOWNLOAD_SVG}<span>download</span>`;
+    if (svg)
+      actions.append(
+        copyButton("copy svg", () =>
+          navigator.clipboard.write([
+            new ClipboardItem({
+              "text/plain": grab()
+                .then((r) => r.text())
+                .then((t) => new Blob([t], { type: "text/plain" })),
+            }),
+          ]),
+        ),
+      );
+    actions.append(
+      copyButton("copy url", () => navigator.clipboard.writeText(file.url)),
+      dl,
+    );
+    actions.firstChild.classList.add("primary");
+
+    const bar = document.createElement("div");
+    bar.className = "media-bar";
+    bar.append(meta, actions);
+    section.append(stage, bar);
+
+    img.onerror = () => section.remove();
+    img.onload = () => {
+      const c = document.createElement("canvas");
+      c.width = c.height = 32;
+      const ctx = c.getContext("2d", { willReadFrequently: true });
+      try {
+        ctx.drawImage(img, 0, 0, 32, 32);
+        const px = ctx.getImageData(0, 0, 32, 32).data;
+        let ink = 0;
+        let weight = 0;
+        let clear = 0;
+        for (let i = 0; i < px.length; i += 4) {
+          const a = px[i + 3] / 255;
+          if (a < 0.5) clear++;
+          ink += a * (0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]);
+          weight += a;
+        }
+        if (clear < 64 || !weight) {
+          section.classList.add("opaque");
+          return;
+        }
+        const lum = ink / weight / 255;
+        const bg = getComputedStyle(stage).backgroundColor.match(/\d+/g) || [];
+        const bgLum = (0.2126 * bg[0] + 0.7152 * bg[1] + 0.0722 * bg[2]) / 255;
+        if (Math.abs(lum - bgLum) < 0.3)
+          section.classList.add(lum < 0.5 ? "ink-dark" : "ink-light");
+      } catch {}
+    };
+    return section;
   };
 
   const renderAllTab = () => {
     const results = data.results;
     const mixed = results.mixed || [];
     const frag = document.createDocumentFragment();
+    const web = results.web?.results || [];
+    let webSlot = 0;
     let discussionsRendered = false;
     let faqRendered = false;
+    let pendingFaq = null;
+    const MIN_WEB_BEFORE_FAQ = 5;
+    let webRendered = 0;
+    let pendingDiscussions = null;
+    const MIN_WEB_BEFORE_DISCUSSIONS = 4;
 
+    const buildDiscussions = () => {
+      const section = document.createElement("section");
+      section.className = "discussions-section";
+      const h3 = document.createElement("h3");
+      h3.textContent = "discussions";
+      section.append(h3);
+
+      const items = results.discussions.results.slice(0, 4);
+      const list = document.createElement("div");
+      list.className = "discussions-list";
+      for (const d of items) list.append(renderDiscussionResult(d));
+      section.append(list);
+
+      if (items.length > 1) {
+        list.classList.add("collapsed");
+        const toggle = document.createElement("button");
+        toggle.className = "discussions-toggle";
+        toggle.textContent = `show ${items.length - 1} more`;
+        toggle.onclick = () => {
+          toggle.disabled = true;
+          toggle.classList.add("leaving");
+          animateResize(list, () => list.classList.remove("collapsed")).then(
+            () => toggle.remove(),
+          );
+        };
+        section.append(toggle);
+      }
+      return section;
+    };
+
+    if (results.file?.url) frag.append(renderFileCard(results.file));
     const richSection = renderRichResults(results.rich);
     if (richSection) frag.append(richSection);
 
     if (mixed.length) {
       for (const item of mixed) {
         const type = item.type;
-        const idx = item.index ?? item.all?.index;
 
-        if (type === "web" && results.web?.results?.[idx]) {
-          frag.append(renderWebResult(results.web.results[idx]));
+        if (type === "web" && web[webSlot]) {
+          frag.append(renderWebResult(web[webSlot++]));
+          webRendered++;
+          if (pendingFaq && webRendered >= MIN_WEB_BEFORE_FAQ) {
+            frag.append(pendingFaq);
+            pendingFaq = null;
+          }
+          if (pendingDiscussions && webRendered >= MIN_WEB_BEFORE_DISCUSSIONS) {
+            frag.append(pendingDiscussions);
+            pendingDiscussions = null;
+            discussionsRendered = true;
+          }
         } else if (type === "news" && results.news?.results) {
           const section = document.createElement("section");
           section.className = "news-section";
@@ -2186,33 +3630,38 @@
           });
           section.append(gallery);
           frag.append(section);
-        } else if (type === "faq" && results.faq?.results?.length && !faqRendered) {
+        } else if (
+          type === "faq" &&
+          results.faq?.results?.length &&
+          !faqRendered
+        ) {
           faqRendered = true;
           const faqSection = renderFaqSection(results.faq);
-          if (faqSection) frag.append(faqSection);
+          if (faqSection && webRendered >= MIN_WEB_BEFORE_FAQ)
+            frag.append(faqSection);
+          else pendingFaq = faqSection;
         } else if (
           type === "discussions" &&
           results.discussions?.results?.length &&
-          !discussionsRendered
+          !discussionsRendered &&
+          !pendingDiscussions
         ) {
-          discussionsRendered = true;
-          const section = document.createElement("section");
-          section.className = "discussions-section";
-          const h3 = document.createElement("h3");
-          h3.textContent = "discussions";
-          section.append(h3);
-          results.discussions.results.slice(0, 3).forEach((d) => {
-            section.append(renderDiscussionResult(d));
-          });
-          frag.append(section);
+          const section = buildDiscussions();
+          if (webRendered >= MIN_WEB_BEFORE_DISCUSSIONS) {
+            frag.append(section);
+            discussionsRendered = true;
+          } else {
+            pendingDiscussions = section;
+          }
         }
       }
-    } else {
-      if (results.web?.results) {
-        results.web.results.forEach((r) => {
-          frag.append(renderWebResult(r));
-        });
+      if (pendingDiscussions && !discussionsRendered) {
+        frag.append(pendingDiscussions);
+        discussionsRendered = true;
+        pendingDiscussions = null;
       }
+    } else {
+      for (const r of web) frag.append(renderWebResult(r));
       if (results.news?.results?.length) {
         const section = document.createElement("section");
         section.className = "news-section";
@@ -2229,21 +3678,16 @@
       }
     }
 
+    if (pendingFaq) frag.append(pendingFaq);
+
     if (!faqRendered && results.faq?.results?.length) {
       const faqSection = renderFaqSection(results.faq);
       if (faqSection) frag.append(faqSection);
     }
 
     if (!discussionsRendered && results.discussions?.results?.length) {
-      const section = document.createElement("section");
-      section.className = "discussions-section";
-      const h3 = document.createElement("h3");
-      h3.textContent = "Discussions";
-      section.append(h3);
-      results.discussions.results.slice(0, 3).forEach((d) => {
-        section.append(renderDiscussionResult(d));
-      });
-      frag.append(section);
+      frag.append(buildDiscussions());
+      discussionsRendered = true;
     }
 
     const placeholders = [
@@ -2264,7 +3708,12 @@
     const frag = document.createDocumentFragment();
 
     const infobox = renderInfobox(results.infobox);
-    if (infobox) frag.append(infobox);
+    if (infobox?.classList.contains("entity")) {
+      const wrap = document.createElement("section");
+      wrap.className = "entity-wrap";
+      wrap.append(infobox);
+      document.querySelector(".body").before(wrap);
+    } else if (infobox) frag.append(infobox);
 
     if (results.videos?.results?.length) {
       const list = document.createElement("div");
@@ -2284,35 +3733,355 @@
     return frag;
   };
 
-  const data = __results_template__;
+  const data = self.__ms.data;
+  let blockedCount = 0;
+  for (const key of ["web", "discussions", "news", "videos"]) {
+    const list = data.results?.[key]?.results;
+    if (!Array.isArray(list)) continue;
+    data.results[key].results =
+      key === "web" ? arrange(list) : dropBlocked(list);
+    blockedCount += list.length - data.results[key].results.length;
+  }
   let hasMoreResults = data.more_results_available !== false;
+  refillWhenLow(data);
 
-  if (data.captchaHtml) {
-    solveCaptcha(data.captchaHtml).then(() => {
+  const optionsBtn = document.querySelector("#options-btn");
+  const optionsPopup = document.querySelector("#options-popup");
+  const setOptionsOpen = (open) => {
+    if (!open && optionsPopup.contains(document.activeElement))
+      optionsBtn.focus({ preventScroll: true });
+    if (open) {
+      optionsPopup.classList.remove("sub");
+      document.querySelector("#time-filter")?.classList.remove("open");
+    }
+    optionsPopup.inert = !open;
+    optionsPopup.classList.toggle("visible", open);
+    optionsBtn.setAttribute("aria-expanded", String(open));
+  };
+  setOptionsOpen(false);
+  optionsBtn.setAttribute("aria-controls", "options-popup");
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !optionsPopup.classList.contains("visible"))
+      return;
+    event.preventDefault();
+    setOptionsOpen(false);
+  });
+  const linksOnly = document.querySelector("#links-only");
+
+  const syncPrefs = () => {
+    linksOnly.checked = /(?:^|;\s*)links_only=1\b/.test(document.cookie);
+    document.body.classList.toggle("links-only", linksOnly.checked);
+    document.body.classList.toggle("no-bold", pref("ms-bold") === "0");
+    document.body.classList.toggle("no-thumbs", pref("ms-thumbs") === "0");
+    const rules = domainRules();
+    for (const el of document.querySelectorAll(".web-result[data-url]")) {
+      el.style.display =
+        ruleFor(el.dataset.url, rules) === "block" ? "none" : "";
+    }
+  };
+  syncPrefs();
+  addEventListener("ms-prefs", syncPrefs);
+  linksOnly.addEventListener("change", () => {
+    document.cookie = `links_only=${linksOnly.checked ? 1 : 0}; path=/; max-age=31536000; samesite=lax`;
+    syncPrefs();
+  });
+
+  const search = new URLSearchParams(location.search);
+  const keepParam = (name, value) => {
+    const hidden = document.createElement("input");
+    hidden.type = "hidden";
+    hidden.name = name;
+    hidden.value = value;
+    document.querySelector("header form").append(hidden);
+  };
+  const navigateWith = (changes) => {
+    const u = new URL(location.href);
+    for (const [k, v] of Object.entries(changes)) {
+      if (v) u.searchParams.set(k, v);
+      else u.searchParams.delete(k);
+    }
+    location.assign(u);
+  };
+
+  const regionNames = new Intl.DisplayNames(["en"], { type: "region" });
+  const globe = `<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0"/><path d="M3.6 9h16.8"/><path d="M3.6 15h16.8"/><path d="M11.5 3a17 17 0 0 0 0 18"/><path d="M12.5 3a17 17 0 0 1 0 18"/></svg>`;
+
+  const { buildPicker, addSub } = menuPicker(optionsPopup, reducedMotion);
+
+  const timeEl = document.querySelector("#time-filter");
+  const timeOptions = [
+    { value: "", text: "any time" },
+    { value: "pd", text: "past day" },
+    { value: "pw", text: "past week" },
+    { value: "pm", text: "past month" },
+    { value: "py", text: "past year" },
+  ];
+  const timeValue = search.get("tf") || "";
+  const timeBtn = timeEl.querySelector(".tab-filter-btn");
+  const timeMenu = document.createElement("div");
+  timeMenu.className = "tab-filter-menu";
+  const timePicker = buildPicker({
+    options: timeOptions,
+    value: timeValue,
+    label: "time",
+    onPick: (v) =>
+      v === timeValue ? setTimeOpen(false) : navigateWith({ tf: v }),
+  });
+  timeMenu.append(timePicker.el);
+  const setTimeOpen = (open) => {
+    timeEl.classList.toggle("open", open);
+    timeBtn.setAttribute("aria-expanded", String(open));
+    if (open) timePicker.show();
+  };
+  timeBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setOptionsOpen(false);
+    setTimeOpen(!timeEl.classList.contains("open"));
+  });
+  timeMenu.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    setTimeOpen(false);
+    timeBtn.focus();
+  });
+  document.addEventListener("click", (e) => {
+    if (!timeEl.contains(e.target)) setTimeOpen(false);
+  });
+  timeEl.append(timeMenu);
+  if (search.get("tf")) keepParam("tf", search.get("tf"));
+
+  const regionValue = search.get("rg") || "";
+  addSub("region", document.querySelector("#region-row"), {
+    value: regionValue,
+    searchable: true,
+    lead: true,
+    options: [
+      { value: "", text: "any region", icon: globe },
+      ..."ar au at be br ca cl cn dk fi fr de hk in id it jp kr my mx nl nz no ph pl pt ru sa za es se ch tw tr gb us"
+        .split(" ")
+        .map((c) => ({
+          value: c,
+          text: regionNames.of(c.toUpperCase()),
+          flag: c,
+        }))
+        .sort((a, b) => a.text.localeCompare(b.text)),
+    ],
+    onPick: (v) => navigateWith({ rg: v }),
+  });
+  if (regionValue) keepParam("rg", regionValue);
+
+  const lensValue = search.get("cl")
+    ? `cl:${search.get("cl")}`
+    : search.get("lens") || "";
+  const encodeLens = (l) =>
+    btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(l))))
+      .replaceAll("+", "-")
+      .replaceAll("/", "_")
+      .replace(/=+$/, "");
+  const lensOptions = () => {
+    let lenses = [];
+    try {
+      lenses = JSON.parse(pref("ms-lenses") || "[]");
+    } catch {}
+    const filter = `<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v2.172a2 2 0 0 1 -.586 1.414l-4.414 4.414v7l-6 2v-8.5l-4.48 -4.928a2 2 0 0 1 -.52 -1.345v-2.227z"/></svg>`;
+    const custom = lenses.map((l) => ({
+      value: `cl:${encodeLens(l)}`,
+      text: l.n,
+      icon: filter,
+    }));
+    if (
+      lensValue.startsWith("cl:") &&
+      !custom.some((o) => o.value === lensValue)
+    )
+      custom.push({ value: lensValue, text: "shared lens", icon: filter });
+    return [
+      {
+        value: "",
+        text: "none",
+        icon: `<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10a7 7 0 1 0 14 0a7 7 0 1 0 -14 0"/><path d="M21 21l-6 -6"/></svg>`,
+      },
+      {
+        value: "forums",
+        text: "forums",
+        icon: `<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 14l-3 -3h-7a1 1 0 0 1 -1 -1v-6a1 1 0 0 1 1 -1h9a1 1 0 0 1 1 1v10"/><path d="M14 15v2a1 1 0 0 1 -1 1h-7l-3 3v-10a1 1 0 0 1 1 -1h2"/></svg>`,
+      },
+      {
+        value: "academic",
+        text: "academic",
+        icon: `<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M22 9l-10 -4l-10 4l10 4l10 -4v6"/><path d="M6 10.6v5.4a6 3 0 0 0 12 0v-5.4"/></svg>`,
+      },
+      {
+        value: "programming",
+        text: "programming",
+        icon: `<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7 8l-4 4l4 4"/><path d="M17 8l4 4l-4 4"/><path d="M14 4l-4 16"/></svg>`,
+      },
+      {
+        value: "pdfs",
+        text: "pdfs",
+        icon: `<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3v4a1 1 0 0 0 1 1h4"/><path d="M17 21h-10a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2h7l5 5v11a2 2 0 0 1 -2 2z"/><path d="M9 13h6"/><path d="M9 17h6"/></svg>`,
+      },
+      ...custom,
+      {
+        value: "new",
+        text: "new lens",
+        icon: `<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>`,
+      },
+    ];
+  };
+  const refreshLenses = addSub("lens", document.querySelector("#lens-row"), {
+    value: lensValue,
+    options: lensOptions(),
+    onPick: (v) => {
+      if (v === "new") {
+        setOptionsOpen(false);
+        import("/s/settings.js").then((m) => m.openSettings("new-lens"));
+        return;
+      }
+      navigateWith(
+        v.startsWith("cl:")
+          ? { cl: v.slice(3), lens: "" }
+          : { lens: v, cl: "" },
+      );
+    },
+  });
+  addEventListener("ms-prefs", () => refreshLenses(lensOptions()));
+  if (search.get("lens")) keepParam("lens", search.get("lens"));
+  if (search.get("cl")) keepParam("cl", search.get("cl"));
+
+  document.querySelector("#open-settings").addEventListener("click", () => {
+    setOptionsOpen(false);
+    import("/s/settings.js").then((m) => m.openSettings());
+  });
+
+  const engines = self.__ms.engines;
+  const engineRow = document.querySelector("#engine-row");
+  if (engines.length > 1)
+    addSub("engine", engineRow, {
+      value:
+        document.cookie.match(/(?:^|;\s*)engine=(brave|kagi|exa)\b/)?.[1] ||
+        data.fallback_from ||
+        data.engine ||
+        "brave",
+      options: engines.map((e) => ({ value: e, text: e })),
+      onPick: (v) => {
+        document.cookie = `engine=${v}; path=/; max-age=31536000; samesite=lax`;
+        location.reload();
+      },
+    });
+  else engineRow.remove();
+
+  optionsBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setOptionsOpen(!optionsPopup.classList.contains("visible"));
+  });
+
+  document.addEventListener("mousedown", (e) => {
+    if (!optionsPopup.contains(e.target) && !optionsBtn.contains(e.target)) {
+      setOptionsOpen(false);
+    }
+  });
+
+  if (data.pow_required) {
+    solveCaptcha().then(() => {
       setTimeout(() => {
         location.reload();
       }, 1000);
     });
   } else {
-    document.getElementById("results-all").append(renderAllTab());
-    document.getElementById("sidebar").append(renderSidebar());
+    const mainFrag = renderAllTab();
+    const sideFrag = renderSidebar();
+    document.getElementById("results-all").append(mainFrag);
+    document.getElementById("sidebar").append(sideFrag);
     showGeniusInstantAnswer();
+    try {
+      showQuoteInstantAnswer();
+    } catch {}
 
-    import("/s/widgets.js")
-      .then(({ renderLocalWidgets }) => {
-        const widget = renderLocalWidgets(currentQuery);
-        if (widget) document.getElementById("results-all").prepend(widget);
-      })
-      .catch(() => {});
+    const r = data.results;
+    const isEmpty =
+      !r.web?.results?.length &&
+      !r.news?.results?.length &&
+      !r.discussions?.results?.length &&
+      !r.infobox?.results?.length &&
+      !r.videos?.results?.length &&
+      !r.rich?.length;
+    const resultsAll = document.getElementById("results-all");
+    if (
+      isEmpty &&
+      currentQuery &&
+      !/^(?:img:[0-9a-f]{24}|https?:\/\/\S+\.(?:jpe?g|png|webp|gif|avif|bmp)(?:[?#]\S*)?)$/i.test(
+        currentQuery,
+      )
+    ) {
+      const box = document.createElement("div");
+      box.className = "results-empty";
+      const failed = Boolean(data.search_error);
+      const title = document.createElement("p");
+      title.className = "results-empty-title";
+      title.textContent = failed
+        ? "search failed"
+        : blockedCount
+          ? `your domain rules blocked all ${blockedCount} results`
+          : `no results for "${currentQuery}"`;
+      const detail = document.createElement("p");
+      detail.className = "results-empty-detail";
+      detail.textContent = failed
+        ? data.search_error
+        : blockedCount
+          ? "change them in settings, or try different words"
+          : "try fewer or different words";
+      box.append(title, detail);
+      if (failed) {
+        const retry = document.createElement("button");
+        retry.className = "results-retry";
+        retry.type = "button";
+        retry.textContent = "try again";
+        retry.onclick = () => {
+          retry.disabled = true;
+          retry.textContent = "retrying…";
+          const u = new URL(location.href);
+          u.searchParams.set("_r", String(Date.now() % 100000));
+          location.replace(u.toString());
+        };
+        box.append(retry);
+      }
+      resultsAll.append(box);
+    } else if (data.fallback_from && data.engine !== data.fallback_from) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "engine-chip";
+      chip.setAttribute("aria-expanded", "false");
+      chip.innerHTML = `<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg><span></span>`;
+      chip.lastChild.textContent = data.engine;
+      chip.setAttribute(
+        "aria-label",
+        `${data.fallback_from} failed, using ${data.engine}`,
+      );
+      const tip = document.createElement("span");
+      tip.className = "engine-chip-tip";
+      tip.setAttribute("role", "status");
+      tip.textContent = `${data.fallback_from} ${data.fallback_reason || "didn't answer"}, so these results are from ${data.engine}.`;
+      chip.append(tip);
+      chip.addEventListener("click", (e) => {
+        e.stopPropagation();
+        chip.setAttribute(
+          "aria-expanded",
+          String(chip.getAttribute("aria-expanded") !== "true"),
+        );
+      });
+      document.addEventListener("click", () =>
+        chip.setAttribute("aria-expanded", "false"),
+      );
+      optionsBtn.before(chip);
+    }
   }
 
-  let pk = "__results_pk__";
+  let pk = self.__ms.pk;
   const loadMoreResults = async () => {
     if (isLoading || !hasMoreResults || !currentQuery) return;
 
     isLoading = true;
     const loadingEl = document.getElementById("loading-indicator");
-    loadingEl.style.display = "flex";
+    loadingEl.classList.add("visible");
 
     try {
       const res = await fetch("/p", {
@@ -2321,8 +4090,7 @@
           "X-Galileo-Hash": [...`${currentQuery}${pk}`]
             .reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 0)
             .toString(16),
-          "X-Galileo-JWT": "__results_cl__",
-          "X-Galileo-Pass": "%%galileo_pass%%",
+          "X-Galileo-JWT": self.__ms.cl,
         },
         body: pk,
       });
@@ -2330,39 +4098,40 @@
       pk = res.headers.get("x-galileo-upk") || pk;
       const newData = await res.json();
 
-      if (newData.captchaHtml) {
-        await solveCaptcha(newData.captchaHtml);
-        loadMoreResults();
+      if (newData.pow_required) {
+        if (await refillPool()) setTimeout(loadMoreResults);
+        else hasMoreResults = false;
         return;
       }
+      refillWhenLow(newData);
 
       if (newData.error || !newData.results?.web?.results?.length) {
         hasMoreResults = false;
-        loadingEl.style.display = "none";
+        loadingEl.classList.remove("visible");
         if (!newData.results?.web?.results?.length) {
           const endEl = document.createElement("div");
           endEl.className = "end-of-results";
-          endEl.textContent = "No more results";
+          endEl.textContent = "no more results";
           document.getElementById("results-all").append(endEl);
         }
         return;
       }
 
-      const resultsContainer = document.getElementById("results-all");
       const webResults = newData.results.web.results;
+      const batch = document.createDocumentFragment();
+      for (const r of arrange(webResults))
+        batch.append(renderWebResult(r, newData.engine || data.engine));
+      loadingEl.classList.remove("visible");
+      document.getElementById("results-all").append(batch);
 
-      for (const r of webResults) {
-        resultsContainer.append(renderWebResult(r));
-      }
-
-      hasMoreResults = newData.more_results_available !== false && webResults.length > 0;
+      hasMoreResults =
+        newData.more_results_available !== false && webResults.length > 0;
     } catch (err) {
       console.error("Failed to load more results:", err);
     } finally {
       isLoading = false;
 
-      if (document.getElementById("loading-indicator"))
-        document.getElementById("loading-indicator").style.display = "none";
+      loadingEl.classList.remove("visible");
     }
   };
 
@@ -2378,10 +4147,11 @@
     },
   );
 
-  if (currentQuery && hasMoreResults && !data.captchaHtml) {
+  if (currentQuery && hasMoreResults && !data.pow_required) {
     observer.observe(sentinel);
   }
 
+  const keyState = { key: "", at: 0 };
   document.addEventListener("keydown", (event) => {
     const input = document.querySelector(".search-bar input");
     const ae = document.activeElement;
@@ -2394,17 +4164,31 @@
     )
       return;
 
-    if (event.key === "/") {
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+
+    const lastKey = keyState.key;
+    const quick = Date.now() - keyState.at < 600;
+    keyState.key = event.key;
+    keyState.at = Date.now();
+
+    if (
+      ["/", "i", "a", "S"].includes(event.key) ||
+      (event.key === "c" && lastKey === "c" && quick)
+    ) {
+      if (event.key === "S" || event.key === "c") input.value = "";
       input.focus();
-      input.setSelectionRange(input.value.length, input.value.length);
+      const at = event.key === "i" ? 0 : input.value.length;
+      input.setSelectionRange(at, at);
+      keyState.key = "";
       event.preventDefault();
+      return;
     }
 
     if (event.key === "w") {
       document.querySelectorAll(".tabs .tab")[0].click();
     }
 
-    if (event.key === "i") {
+    if (event.key === "p") {
       document.querySelectorAll(".tabs .tab")[1].click();
     }
 
@@ -2412,25 +4196,51 @@
       document.querySelectorAll(".tabs .tab")[2].click();
     }
 
+    const visibleResults = () =>
+      [...document.querySelectorAll(".result-title")].filter((r) =>
+        r.checkVisibility(),
+      );
+
+    if (event.key === "y" && lastKey === "y" && quick) {
+      const results = visibleResults();
+      const target = results.includes(document.activeElement)
+        ? document.activeElement
+        : results.find((r) => r.getBoundingClientRect().top >= 0);
+      keyState.key = "";
+      if (!target?.href) return;
+      (navigator.clipboard?.writeText(target.href) ?? Promise.reject())
+        .then(
+          () => "link copied",
+          () => "couldn't copy the link",
+        )
+        .then((text) => {
+          document.querySelector(".ms-toast")?.remove();
+          const toast = Object.assign(document.createElement("div"), {
+            className: "ms-toast",
+            role: "status",
+            textContent: text,
+          });
+          document.body.append(toast);
+          setTimeout(() => toast.remove(), 1600);
+        });
+      return;
+    }
+
     if (["j", "k", "ArrowUp", "ArrowDown"].includes(event.key)) {
-      const results = Array.from(document.querySelectorAll(".result-title"));
+      const results = visibleResults();
       if (!results.length) return;
 
-      let active = document.activeElement;
-      let index = results.indexOf(active);
-
-      if (event.key === "k" || event.key === "ArrowDown") {
-        if (index === -1 || index === results.length - 1) {
-          index = 0;
-        } else {
-          index++;
-        }
-      } else if (event.key === "j" || event.key === "ArrowUp") {
-        if (index <= 0) {
-          index = results.length - 1;
-        } else {
-          index--;
-        }
+      const down = event.key === "j" || event.key === "ArrowDown";
+      let index = results.indexOf(document.activeElement);
+      if (index === -1) {
+        index = down
+          ? results.findIndex((r) => r.getBoundingClientRect().top >= 0)
+          : results.findLastIndex(
+              (r) => r.getBoundingClientRect().bottom <= innerHeight,
+            );
+        if (index === -1) index = down ? 0 : results.length - 1;
+      } else {
+        index = (index + (down ? 1 : -1) + results.length) % results.length;
       }
 
       results[index].focus();

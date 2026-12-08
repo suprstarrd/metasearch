@@ -1,111 +1,37 @@
-import { transform } from "lightningcss";
-import { minify } from "terser";
+const cache = {};
 
-let cssTemplate,
-  searchTemplate,
-  searchJavaScript,
-  imagesTemplate,
-  imagesJavaScript,
-  newsTemplate,
-  newsJavaScript;
+async function readAsset(path) {
+  let resp = await env.ASSETS.fetch(new Request(`https://assets${path}`));
+  if (resp.status >= 300 && resp.status < 400) {
+    const location = resp.headers.get("location");
+    if (location) {
+      resp = await env.ASSETS.fetch(
+        new Request(new URL(location, `https://assets${path}`)),
+      );
+    }
+  }
+  return resp.text();
+}
 
-export const css = async () => {
-  if (process.env.NODE_END !== "development" && cssTemplate) return cssTemplate;
+async function load(key, path, fn) {
+  if (cache[key]) return cache[key];
+  let html = await readAsset(path);
+  if (fn) html = await fn(html);
+  cache[key] = html;
+  return html;
+}
 
-  const css = transform({
-    filename: "style.css",
-    code: Buffer.from(await Bun.file("./public/search.css").text()),
-    minify: true,
-    sourceMap: false,
-  }).code;
-
-  cssTemplate = css.toString();
-  return cssTemplate;
-};
-
-export const web = async () => {
-  if (process.env.NODE_END !== "development" && searchTemplate)
-    return searchTemplate;
-
-  const code = (await Bun.file("./public/web/index.html").text()).replace(
-    "/**css**/",
-    await css(),
+let manifest;
+const injectPage = async (html) => {
+  manifest ??= JSON.parse(await readAsset("/assets/page-manifest.json"));
+  return html.replace(
+    /\/s\/@page\/([\w.]+)/g,
+    (_, name) => `/s/${manifest[name]}`,
   );
-
-  searchTemplate = code;
-  return code;
 };
 
-export const webJs = async () => {
-  if (process.env.NODE_END !== "development" && searchJavaScript)
-    return searchJavaScript;
-
-  const { code } = await minify(
-    await Bun.file("./public/web/index.js").text(),
-    {
-      sourceMap: false,
-      mangle: true,
-    },
-  );
-
-  searchJavaScript = code;
-  return code;
-};
-
-export const images = async () => {
-  if (process.env.NODE_END !== "development" && imagesTemplate)
-    return imagesTemplate;
-
-  const code = (await Bun.file("./public/images/index.html").text()).replace(
-    "/**css**/",
-    await css(),
-  );
-
-  imagesTemplate = code;
-  return code;
-};
-
-export const imagesJs = async () => {
-  if (process.env.NODE_END !== "development" && imagesJavaScript)
-    return imagesJavaScript;
-
-  const { code } = await minify(
-    await Bun.file("./public/images/index.js").text(),
-    {
-      sourceMap: false,
-      mangle: true,
-    },
-  );
-
-  imagesJavaScript = code;
-  return code;
-};
-
-export const news = async () => {
-  if (process.env.NODE_END !== "development" && newsTemplate)
-    return newsTemplate;
-
-  const code = (await Bun.file("./public/news/index.html").text()).replace(
-    "/**css**/",
-    await css(),
-  );
-
-  newsTemplate = code;
-  return code;
-};
-
-export const newsJs = async () => {
-  if (process.env.NODE_END !== "development" && newsJavaScript)
-    return newsJavaScript;
-
-  const { code } = await minify(
-    await Bun.file("./public/news/index.js").text(),
-    {
-      sourceMap: false,
-      mangle: true,
-    },
-  );
-
-  newsJavaScript = code;
-  return code;
-};
+export const home = () => load("home", "/index.html", injectPage);
+export const web = () => load("web", "/web/index.html", injectPage);
+export const images = () => load("images", "/images/index.html", injectPage);
+export const news = () => load("news", "/news/index.html", injectPage);
+export const maps = () => load("maps", "/maps/index.html", injectPage);

@@ -1,39 +1,16 @@
-import { parseExpressionAt } from "acorn";
+import braveData from "./braveData.js";
 import braveFetch from "./braveFetch.js";
-import {
-  buildCaptchaResponse,
-  endCaptchaFlow,
-  getTokenKeys,
-  isCaptchaPage,
-  submitCaptcha,
-} from "./captcha.js";
+import markCloaked from "./uncloak.js";
 
-const simplify = (node) => {
-  if (!node) return null;
-
-  switch (node.type) {
-    case "Literal":
-      return node.value;
-    case "ObjectExpression": {
-      const obj = {};
-      for (const prop of node.properties) {
-        const key = prop.key.name || prop.key.value;
-        obj[key] = simplify(prop.value);
-      }
-      return obj;
-    }
-    case "ArrayExpression":
-      return node.elements.map(simplify);
-    default:
-      return null;
-  }
-};
-
-export default async function search(query, page = 0) {
+export default async function search(
+  query,
+  page = 0,
+  { attempts, clearance, safe, time, region } = {},
+) {
   const resp = await braveFetch(
     `https://search.brave.com/search?q=${encodeURIComponent(
       query,
-    )}${page ? `&offset=${page}` : ""}&source=web`,
+    )}${page ? `&offset=${page}` : ""}${time ? `&tf=${time}` : ""}&source=web`,
     {
       headers: {
         accept:
@@ -41,23 +18,21 @@ export default async function search(query, page = 0) {
       },
       referrerPolicy: "strict-origin-when-cross-origin",
       method: "GET",
+      sniffBlockPage: true,
+      attempts,
+      clearance,
+      safe,
+      region,
     },
   );
 
   const raw = await resp.text();
 
-  const script =
-    `[{i:${raw.split(`[{type:"data",data:`).slice(1).join(`[{type:"data",data:`).split("</script>")[0]}`
-      .split("\n")[0]
-      .trim()
-      .replace(/,$/, "");
-
-  const exprAst = parseExpressionAt(script, 0, { ecmaVersion: 2020 });
-
   try {
-    const simplified = simplify(exprAst.elements[1]).data;
+    const simplified = braveData(raw);
 
-    return {
+    return markCloaked({
+      pow_low: resp.powLow,
       badResults:
         simplified.badResults || simplified.body.response.query.bad_results,
       more_results_available:
@@ -74,6 +49,7 @@ export default async function search(query, page = 0) {
                   ? {
                       hostname: r.meta_url.hostname,
                       favicon: r.meta_url.favicon,
+                      path: r.meta_url.path,
                     }
                   : null,
                 profile: r.profile
@@ -82,7 +58,9 @@ export default async function search(query, page = 0) {
                       img: r.profile.img,
                     }
                   : null,
-                thumbnail: r.thumbnail ? { src: r.thumbnail.src } : null,
+                thumbnail: r.thumbnail
+                  ? { src: r.thumbnail.src, original: r.thumbnail.original }
+                  : null,
                 deep_results: r.deep_results?.buttons
                   ? {
                       buttons: r.deep_results.buttons.map((b) => ({
@@ -113,6 +91,7 @@ export default async function search(query, page = 0) {
                   ? {
                       hostname: r.meta_url.hostname,
                       favicon: r.meta_url.favicon,
+                      path: r.meta_url.path,
                     }
                   : null,
                 profile: r.profile
@@ -121,7 +100,9 @@ export default async function search(query, page = 0) {
                       img: r.profile.img,
                     }
                   : null,
-                thumbnail: r.thumbnail ? { src: r.thumbnail.src } : null,
+                thumbnail: r.thumbnail
+                  ? { src: r.thumbnail.src, original: r.thumbnail.original }
+                  : null,
               })),
             }
           : null,
@@ -134,13 +115,18 @@ export default async function search(query, page = 0) {
                 age: r.age,
                 meta_url: r.meta_url ? { hostname: r.meta_url.hostname } : null,
                 profile: r.profile ? { name: r.profile.name } : null,
-                thumbnail: r.thumbnail ? { src: r.thumbnail.src } : null,
+                thumbnail: r.thumbnail
+                  ? { src: r.thumbnail.src, original: r.thumbnail.original }
+                  : null,
                 video: r.video
                   ? {
                       duration: r.video.duration,
                       creator: r.video.creator,
                       thumbnail: r.video.thumbnail
-                        ? { src: r.video.thumbnail.src }
+                        ? {
+                            src: r.video.thumbnail.src,
+                            original: r.video.thumbnail.original,
+                          }
                         : null,
                     }
                   : null,
@@ -180,6 +166,7 @@ export default async function search(query, page = 0) {
                   ? {
                       hostname: r.meta_url.hostname,
                       favicon: r.meta_url.favicon,
+                      path: r.meta_url.path,
                     }
                   : null,
               })),
@@ -231,6 +218,8 @@ export default async function search(query, page = 0) {
                       name: r.weather.location.name,
                       country: r.weather.location.country,
                       state: r.weather.location.state,
+                      lat: r.weather.location.coords?.lat,
+                      lon: r.weather.location.coords?.lon,
                     }
                   : null,
                 current_weather: r.weather.current_weather
@@ -359,17 +348,16 @@ export default async function search(query, page = 0) {
 
         locations: simplified.body.response.locations,
 
-        recepies: simplified.body.response.recepies,
+        recepies:
+          simplified.body.response.recipes || simplified.body.response.recepies,
         images: simplified.body.response.images,
 
         mixed: simplified.body.response.mixed?.main || [],
       },
-    };
-  } catch {
-    if (isCaptchaPage(raw)) {
-      console.log("captchad");
-      return buildCaptchaResponse(raw);
-    }
+    });
+  } catch (e) {
+    console.error("search parse error:", e);
+    throw new Error(`brave parse failed (${resp.status}, ${raw.length}b)`);
   }
 }
 

@@ -1,29 +1,24 @@
-import { parseExpressionAt } from "acorn";
+import braveData from "./braveData.js";
 import braveFetch from "./braveFetch.js";
-import { buildCaptchaResponse, isCaptchaPage } from "./captcha.js";
+import { decodeEntities } from "./kagibot/parse.js";
+import markCloaked from "./uncloak.js";
 
-const simplify = (node) => {
-  if (!node) return null;
+export const IMG_SIZES = ["small", "medium", "large"];
+export const IMG_LAYOUTS = ["wide", "tall", "square"];
 
-  switch (node.type) {
-    case "Literal":
-      return node.value;
-    case "ObjectExpression": {
-      const obj = {};
-      for (const prop of node.properties) {
-        const key = prop.key.name || prop.key.value;
-        obj[key] = simplify(prop.value);
-      }
-      return obj;
-    }
-    case "ArrayExpression":
-      return node.elements.map(simplify);
-    default:
-      return null;
-  }
+const sizeOf = (w, h) => {
+  const side = Math.max(w, h);
+  return side >= 1200 ? "large" : side >= 500 ? "medium" : "small";
 };
 
-export default async function searchImages(query, page = 0) {
+const layoutOf = (w, h) =>
+  w > h * 1.15 ? "wide" : h > w * 1.15 ? "tall" : "square";
+
+export default async function searchImages(
+  query,
+  page = 0,
+  { attempts, clearance, safe, size, layout } = {},
+) {
   const resp = await braveFetch(
     `https://search.brave.com/images?q=${encodeURIComponent(query)}${page ? `&offset=${page}` : ""}&source=web`,
     {
@@ -33,54 +28,56 @@ export default async function searchImages(query, page = 0) {
       },
       referrerPolicy: "strict-origin-when-cross-origin",
       method: "GET",
+      sniffBlockPage: true,
+      attempts,
+      clearance,
+      safe,
     },
   );
 
   const raw = await resp.text();
 
-  const script =
-    `[{i:${raw.split(`[{type:"data",data:`).slice(1).join(`[{type:"data",data:`).split("</script>")[0]}`
-      .split("\n")[0]
-      .trim()
-      .replace(/,$/, "");
-
-  const exprAst = parseExpressionAt(script, 0, { ecmaVersion: 2020 });
-
   try {
-    const simplified = simplify(exprAst.elements[1]).data;
+    const simplified = braveData(raw);
     const imageResults = simplified.body?.response?.results || [];
 
-    return {
-      more_results_available:
-        simplified.body?.response?.query?.more_results_available,
-      results: imageResults.map((r) => ({
-        title: r.title,
-        url: r.url,
-        source: r.source,
-        thumbnail: r.thumbnail?.src || r.properties?.url,
-        properties: r.properties
-          ? {
-              url: r.properties.url,
-              width: r.properties.width,
-              height: r.properties.height,
-            }
-          : null,
-        meta_url: r.meta_url
-          ? {
-              hostname: r.meta_url.hostname,
-              favicon: r.meta_url.favicon,
-            }
-          : null,
-      })),
+    const keep = (r) => {
+      if (!size && !layout) return true;
+      const w = Number(r.properties?.width);
+      const h = Number(r.properties?.height);
+      if (!w || !h) return false;
+      if (size && sizeOf(w, h) !== size) return false;
+      return !layout || layoutOf(w, h) === layout;
     };
-  } catch {
-    if (isCaptchaPage(raw)) {
-      return buildCaptchaResponse(raw);
-    }
 
-    return {
-      more_results_available: false,
-      results: [],
-    };
+    return markCloaked({
+      pow_low: resp.powLow,
+      more_results_available:
+        simplified.body?.response?.query?.more_results_available ?? false,
+      results: imageResults
+        .map((r) => ({
+          title: decodeEntities(r.title),
+          url: r.url,
+          source: r.source,
+          thumbnail: r.thumbnail?.src || r.properties?.url,
+          properties: r.properties
+            ? {
+                url: r.properties.url,
+                width: r.properties.width,
+                height: r.properties.height,
+              }
+            : null,
+          meta_url: r.meta_url
+            ? {
+                hostname: r.meta_url.hostname,
+                favicon: r.meta_url.favicon,
+              }
+            : null,
+        }))
+        .filter(keep),
+    });
+  } catch (e) {
+    console.error("image search parse error:", e);
+    throw new Error(`brave image parse failed (${resp.status})`);
   }
 }

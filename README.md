@@ -1,6 +1,5 @@
-
 <p align="center">
-  <img src="/public/assets/teto_big.webp" width="100" height="100" alt="Teto">
+  <img src="/public/assets/teto.webp" width="100" height="100" alt="Teto">
   <br>
 
   <p align="center">
@@ -16,53 +15,33 @@
 
 <br>
 
-[search.tiago.zip](https://search.tiago.zip) is a lightweight yet powerful metasearch engine focused on user privacy and performance. it sources data from brave search and solves challenges to provide comprehensive answers without tracking or storing user data.
+[search.tiago.zip](https://search.tiago.zip) is very pretty and fast metasearch engine running on cf workers, sourcing answers from brave search and kagi :3
 
-### private by design
+### privacy-first
 
-no tracking is used by default, and you can search the web with no cookies or accounts. argon2d proof-of-work is used to prevent automation and abuse
-
-we do not log any type of data and your searches are never stored or analyzed.
+no third-party tracking is used by default, and you can search without cookies or accounts. i do not log any type of data and your searches are never stored or analyzed.
 
 ### bangs, rich answers, snippets
 
-similar to duckduckgo, you can use !bangs to search other sites directly. instant answers for calculations, weather, crypto prices, and more are available right on the results page. we also show previews for lyrics, youtube views, and more.
+similar to duckduckgo, you can use !bangs to search other sites directly, and this also supports instant answers for calculations, weather, crypto prices, and more, along with previews for lyrics and youtube videos.
 
-### fast and better dx
+### fast and better ux
 
-unlike html-only search engines, we start by serving css and html, only sending answers in js later, which results in a much better experience.
-
-most keyboard shortcuts are also supported, and the image tab supports a built-in ai slop remover. on chromium-based browsers, you'll also benefit from view transitions between tabs.
-
-### rich answers
-
-we implement most of brave's rich answer features, including calculator, color picker, timer, weather, cryptocurrency prices, and more.
+metasearch works with keyboard shortcuts and the image tab supports a built-in ai slop remover.
 
 ### json api
 
-once the instance author enables it, you can query the engine over a simple authenticated endpoint and get clean JSON back, no scraping required:
+you can query the engine over a simple unauthenticated endpoint:
 
 ```bash
 curl -X POST https://search.tiago.zip/api \
-  -H "Authorization: Bearer YOUR_KEY" \
   -H "Content-Type: application/json" \
   -d '{"query":"metasearch","type":"web","page":0}'
 ```
 
-`type` is one of `web`, `images`, or `news` (defaults to `web`), and `page` is a zero-based offset with no cap. keys live in a D1 database (one row per key, so you can label and revoke them individually):
+[more about the api](https://search.tiago.zip/api)
 
-```bash
-wrangler d1 create metasearch          # paste the id into wrangler.toml
-wrangler d1 migrations apply metasearch --remote
-
-KEY=$(openssl rand -hex 32)
-wrangler d1 execute metasearch --remote \
-  --command "INSERT INTO api_keys (key, label) VALUES ('$KEY', 'alice')"
-```
-
-full docs live at [/api](https://search.tiago.zip/api).
-
-### self-hosting
+## self-hosting
 
 if you'd like to self-host your own instance, you can either run the js directly with pm2 or use docker.
 
@@ -72,14 +51,35 @@ a prebuilt docker image will be published soon. as for hosting the javascript, c
 
 self-hosting does not currently support serverless due to the jwt tokens rotating on restarts, the brave challenge solving system, and the delay in importing bangs
 
-#### proxies
+### updating bangs
 
 we recommend using proxies to distribute requests when self-hosting. you can set proxies using `CYCLETLS_PROXY`.
 
 #### disabling challenges
 
-if you're self-hosting just for yourself, you might want to disable the PoW by setting `process.env.DISABLE_CHALLENGES` to `true`
+### local development
+
+```bash
+# create a .env file with a dev secret
+echo 'JWT_SECRET=dev-secret' > .env
+
+# start local dev server
+bun run dev
+```
+
+### other instances
+
+**most of these are on older versions** without new features or kagi support. they may also be significantly slower than the official instance, and i can't vouch for their privacy or security.
+
+* [tiago.ferencmeszaros.hu](https://tiago.ferencmeszaros.hu?ref=metasearch-readme)
+* [search.dieofdeath.gay](https://search.dieofdeath.gay?ref=metasearch-readme)
+* [s.jim88.de](https://s.jim88.de/?ref=metasearch-readme)
+* [search.pera.lol](https://search.pera.lol?ref=metasearch-readme)
+* [search.itsdefnotleon.qzz.io](https://search.itsdefnotleon.qzz.io?ref=metasearch-readme)
+* [searchengine.killingpeopleis.fun](https://searchengine.killingpeopleis.fun?ref=metasearch-readme)
+
+if you're self-hosting metasearch yourself, please feel free to open a pr to add your instance here!
 
 ### license
 
-all code is licensed under aGPL-v3.0. see [LICENSE](./LICENSE) for more details.
+see [LICENSE](./LICENSE) for more details.
