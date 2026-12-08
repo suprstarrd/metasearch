@@ -1,3 +1,4 @@
+import { env } from "cloudflare:workers";
 import { Elysia, t } from "elysia";
 import { jwtVerify, SignJWT } from "jose";
 import bang from "./bangs.js";
