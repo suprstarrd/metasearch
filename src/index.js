@@ -5,7 +5,6 @@ import bang from "./bangs.js";
 import { rateLimitElysia, recordAndCheck, signRedirect } from "./rateLimit.js";
 import { captchaElysia } from "./search/captcha.js";
 import searchImages from "./search/images.js";
-import * as maps from "./search/maps.js";
 import searchMixed from "./search/mixed.js";
 import searchNews from "./search/news.js";
 import * as templates from "./templates.js";
@@ -32,7 +31,7 @@ new Elysia()
     set.headers["content-type"] = "text/html";
     set.headers.Link = `</s/inter-var-v4.woff2>; rel="preload"; as="font"`;
 
-    if (!q && type !== "maps") {
+    if (!q) {
       set.headers["cache-control"] = "public, max-age=86400";
       return await Bun.file("./public/index.html").text();
     }
@@ -45,15 +44,12 @@ new Elysia()
       return redirect(`/c/${encodeURIComponent(await signRedirect(currentUrl))}`);
     }
 
-    if (q) {
-      const bangUrl = bang(q);
-      if (bangUrl) {
-        return redirect(bangUrl);
-      }
+    const bangUrl = bang(q);
+    if (bangUrl) {
+      return redirect(bangUrl);
     }
 
     let template;
-
     if (type === "images") {
       template = await templates.images();
     } else if (type === "news") {
@@ -64,13 +60,6 @@ new Elysia()
 
     set.headers["cache-control"] = "public, max-age=300";
 
-    const qSafe = q || "";
-    const pageTitle = qSafe
-      ? qSafe.replace("<", "&lt;").replaceAll(">", "&gt;")
-      : type === "maps"
-        ? "maps"
-        : "search";
-
     const html = template
       .replace("%%pageTitle%%", q.replace("<", "&lt;").replaceAll(">", "&gt;"))
       .replace(
@@ -79,7 +68,7 @@ new Elysia()
       )
       .replaceAll(
         "%%inputValue%%",
-        qSafe
+        q
           .replaceAll("<", "&lt;")
           .replaceAll(">", "&gt;")
           .replaceAll('"', "&quot;"),
@@ -120,10 +109,7 @@ new Elysia()
 
     let template, results;
 
-    if (payload.t === "maps") {
-      template = await templates.mapsJs();
-      results = { initialQuery: payload.s || null };
-    } else if (payload.t === "images") {
+    if (payload.t === "images") {
       template = await templates.imagesJs();
       results = await searchImages(payload.s);
     } else if (payload.t === "news") {
