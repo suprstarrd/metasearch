@@ -109,3 +109,18 @@ export const newsJs = async () => {
   newsJavaScript = code;
   return code;
 };
+
+export const maps = async () => {
+	if (mapsCache) return mapsCache;
+	mapsCache = (await readAsset("/maps/index.html")).replace(
+		"/**css**/",
+		await css(),
+	);
+	return mapsCache;
+};
+
+export const mapsJs = async () => {
+	if (mapsJsCache) return mapsJsCache;
+	mapsJsCache = await readAsset("/maps/index.js");
+	return mapsJsCache;
+};
