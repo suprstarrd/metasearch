@@ -1,200 +1,221 @@
 import { Elysia, t } from "elysia";
-import { CloudflareAdapter } from "elysia/adapter/cloudflare-worker";
-import { env } from "cloudflare:workers";
 import { jwtVerify, SignJWT } from "jose";
 import bang from "./bangs.js";
+import { rateLimitElysia, recordAndCheck, signRedirect } from "./rateLimit.js";
+import { captchaElysia } from "./search/captcha.js";
 import searchImages from "./search/images.js";
 import searchMixed from "./search/mixed.js";
 import searchNews from "./search/news.js";
 import * as templates from "./templates.js";
 
-const getSecret = () => new TextEncoder().encode(env.JWT_SECRET);
+const secret = new TextEncoder().encode(Bun.randomUUIDv7());
 
 const sign = async (payload, expiry) => {
-	return await new SignJWT(payload)
-		.setProtectedHeader({ alg: "HS256" })
-		.setIssuedAt()
-		.setExpirationTime(expiry || "1h")
-		.sign(getSecret());
+  return await new SignJWT(payload)
+    .setProtectedHeader({ alg: `HS256` })
+    .setIssuedAt()
+    .setExpirationTime(expiry || "1h")
+    .sign(secret);
 };
 
-export default new Elysia({ adapter: CloudflareAdapter })
-	.get("/about", async () => {
-		const resp = await env.ASSETS.fetch(
-			new Request("https://assets/about.html"),
-		);
-		return new Response(resp.body, resp);
-	})
-	.get("/bangs", async () => {
-		const resp = await env.ASSETS.fetch(
-			new Request("https://assets/bangs.html"),
-		);
-		return new Response(resp.body, resp);
-	})
-	.get("/", async ({ query, set, redirect, cookie }) => {
-		const q = query?.q?.replaceAll?.("\n", " ")?.trim();
-		const type = query?.type;
+new Elysia()
+  .use(rateLimitElysia)
+  .use(captchaElysia)
+  .get("/about", async () => Bun.file("./public/about.html"))
+  .get("/bangs", async () => Bun.file("./public/bangs.html"))
+  .get("/", async ({ query, set, redirect, headers, cookie }) => {
+    const q = query?.q?.replaceAll?.("\n", " ")?.trim();
+    const type = query?.type;
 
-		set.headers["content-type"] = "text/html";
-		set.headers.Link = `</s/inter-var-v4.woff2>; rel="preload"; as="font"`;
+    set.headers["content-type"] = "text/html";
+    set.headers.Link = `</s/inter-var-v4.woff2>; rel="preload"; as="font"`;
 
-		if (!q) {
-			set.headers["cache-control"] = "public, max-age=86400";
-			const resp = await env.ASSETS.fetch(
-				new Request("https://assets/index.html"),
-			);
-			return resp.text();
-		}
+    if (!q) {
+      set.headers["cache-control"] = "public, max-age=86400";
+      return await Bun.file("./public/index.html").text();
+    }
 
-		const bangUrl = bang(q);
-		if (bangUrl) {
-			return redirect(bangUrl);
-		}
+    const powToken = query.pass || cookie?.galileo_pass?.value;
+    const rateCheck = await recordAndCheck(powToken);
 
-		let template;
-		if (type === "images") {
-			template = await templates.images();
-		} else if (type === "news") {
-			template = await templates.news();
-		} else {
-			template = await templates.web();
-		}
+    if (!rateCheck.allowed) {
+      const currentUrl = `/?q=${encodeURIComponent(q)}${type ? `&type=${type}` : ""}`;
+      return redirect(`/c/${encodeURIComponent(await signRedirect(currentUrl))}`);
+    }
 
-		set.headers["cache-control"] = "public, max-age=300";
+    const bangUrl = bang(q);
+    if (bangUrl) {
+      return redirect(bangUrl);
+    }
 
-		const html = template
-			.replace(
-				"%%pageTitle%%",
-				q.replace("<", "&lt;").replaceAll(">", "&gt;"),
-			)
-			.replace("%%jsJwt%%", await sign({ s: q, t: type }, "10m"))
-			.replaceAll(
-				"%%inputValue%%",
-				q
-					.replaceAll("<", "&lt;")
-					.replaceAll(">", "&gt;")
-					.replaceAll('"', "&quot;"),
-			)
-			.replaceAll("%%inputValueEncoded%%", encodeURIComponent(q))
-			.replaceAll("&pass", "")
-			.replaceAll('<input type="hidden" name="pass">', "");
+    let template;
 
-		return html;
-	})
-	.get("/p/:q", async ({ set, params }) => {
-		const { payload } = await jwtVerify(params?.q || "", getSecret());
+    if (type === "images") {
+      template = await templates.images();
+    } else if (type === "news") {
+      template = await templates.news();
+    } else {
+      template = await templates.web();
+    }
 
-		set.headers["content-type"] = "application/javascript";
-		set.headers["cache-control"] = "public, max-age=86400";
-		set.headers.Vary = "Accept-Encoding";
+    set.headers["cache-control"] = "public, max-age=300";
 
-		let template, results;
+    const html = template
+      .replace("%%pageTitle%%", q.replace("<", "&lt;").replaceAll(">", "&gt;"))
+      .replace(
+        "%%jsJwt%%",
+        await sign({ s: q, t: type, pass: powToken }, "10m"),
+      )
+      .replaceAll(
+        "%%inputValue%%",
+        q
+          .replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;")
+          .replaceAll('"', "&quot;"),
+      )
+      .replaceAll("%%inputValueEncoded%%", encodeURIComponent(q))
+      .replaceAll(
+        "&pass",
+        query.pass ? `&pass=${encodeURIComponent(query.pass)}` : "",
+      )
+      .replaceAll(
+        `<input type="hidden" name="pass">`,
+        query.pass
+          ? `<input type="hidden" name="pass" value="${encodeURIComponent(query.pass)}">`
+          : "",
+      );
 
-		if (payload.t === "images") {
-			template = await templates.imagesJs();
-			results = await searchImages(payload.s);
-		} else if (payload.t === "news") {
-			template = await templates.newsJs();
-			results = await searchNews(payload.s);
-		} else {
-			template = await templates.webJs();
-			results = await searchMixed(payload.s);
-		}
+    if (headers["accept-encoding"]?.includes?.("gzip")) {
+      set.headers["Content-Encoding"] = "gzip";
+      return Bun.gzipSync(html);
+    }
 
-		const js = template
-			.replace(
-				"__results_pk__",
-				await sign({ q: payload.s, p: 1, t: payload.t }, "2h"),
-			)
-			.replace(
-				"__results_cl__",
-				await sign(
-					{
-						v: payload.s,
-						_: crypto.randomUUID().split("-")[0],
-					},
-					"6h",
-				),
-			)
-			.replace("__results_template__", JSON.stringify(results))
-			.replace("%%galileo_pass%%", "");
+    return html;
+  })
+  .get("/p/:q", async ({ set, params, cookie, redirect, headers }) => {
+    const { payload } = await jwtVerify(params?.q || "", secret);
+    const powToken = payload.pass || cookie?.galileo_pass?.value;
+    const rateCheck = await recordAndCheck(powToken);
 
-		return js;
-	})
-	.post(
-		"/p",
-		async ({ set, headers, body, cookie }) => {
-			const secret = getSecret();
-			const { payload } = await jwtVerify(body, secret);
+    if (!rateCheck.allowed) {
+      return redirect(
+        `/c/${encodeURIComponent(await signRedirect(`/a/${params.q}`))}`,
+      );
+    }
 
-			if (!payload.q || !payload.p) {
-				return ["missing q or p"];
-			}
+    set.headers["content-type"] = "application/javascript";
+    set.headers["cache-control"] = "public, max-age=86400";
+    set.headers.Vary = "Accept-Encoding";
 
-			if (
-				!headers["x-galileo-hash"] ||
-				!headers["x-galileo-jwt"] ||
-				headers["x-galileo-hash"] !==
-					[...`${payload.q}${body}`]
-						.reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 0)
-						.toString(16)
-			) {
-				return ["invalid hash"];
-			}
+    let template, results;
 
-			const page = payload.p || 1;
-			const q = payload.q;
-			const isImages = payload.t === "images";
-			const isNews = payload.t === "news";
+    if (payload.t === "images") {
+      template = await templates.imagesJs();
+      results = await searchImages(payload.s);
+    } else if (payload.t === "news") {
+      template = await templates.newsJs();
+      results = await searchNews(payload.s);
+    } else {
+      template = await templates.webJs();
+      results = await searchMixed(payload.s);
+    }
 
-			const Cl = await jwtVerify(headers["x-galileo-jwt"], secret);
+    const js = template
+      .replace(
+        "__results_pk__",
+        await sign({ q: payload.s, p: 1, t: payload.t }, "2h"),
+      )
+      .replace(
+        "__results_cl__",
+        await sign({ v: payload.s, _: Bun.randomUUIDv7().split("-")[0] }, "6h"),
+      )
+      .replace("__results_template__", JSON.stringify(results))
+      .replace("%%galileo_pass%%", powToken);
 
-			if (Cl.payload.v !== q) {
-				return ["invalid v"];
-			}
+    if (headers["accept-encoding"]?.includes?.("gzip")) {
+      set.headers["Content-Encoding"] = "gzip";
+      return Bun.gzipSync(js);
+    }
 
-			if (page < 0 || page > 100) {
-				return [];
-			}
+    return js;
+  })
+  .post(
+    "/p",
+    async ({ set, headers, body, cookie }) => {
+      const powToken = cookie?.galileo_pass?.value || headers["x-galileo-pass"];
+      const rateCheck = await recordAndCheck(powToken);
 
-			set.headers["content-type"] = "application/json";
-			set.headers["cache-control"] = "public, max-age=300";
+      if (!rateCheck.allowed) {
+        set.status = 429;
+        return { error: "Rate limit exceeded" };
+      }
 
-			const results = isImages
-				? await searchImages(q, page)
-				: isNews
-					? await searchNews(q, page)
-					: await searchMixed(q, page);
+      const { payload } = await jwtVerify(body, secret);
 
-			if (results?.more_results_available) {
-				set.headers["x-galileo-upk"] = await sign(
-					{
-						q: q,
-						p: page + 1,
-						...(isImages
-							? { t: "images" }
-							: isNews
-								? { t: "news" }
-								: {}),
-					},
-					"2h",
-				);
-			}
+      if (!payload.q || !payload.p) {
+        return ["missing q or p"];
+      }
 
-			return results;
-		},
-		{
-			body: t.String(),
-		},
-	)
-	.get("/s/:file", async ({ set, params }) => {
-		if (params.file.includes("/") || params.file.includes(".."))
-			return "no";
+      if (
+        !headers["x-galileo-hash"] ||
+        !headers["x-galileo-jwt"] ||
+        headers["x-galileo-hash"] !==
+          [...`${payload.q}${body}`]
+            .reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 0)
+            .toString(16)
+      ) {
+        return ["invalid hash"];
+      }
 
-		set.headers["cache-control"] = "public, max-age=5184000";
-		const resp = await env.ASSETS.fetch(
-			new Request(`https://assets/assets/${params.file}`),
-		);
-		return new Response(resp.body, resp);
-	})
-	.compile();
+      const page = payload.p || 1;
+      const q = payload.q;
+      const isImages = payload.t === "images";
+      const isNews = payload.t === "news";
+
+      const Cl = await jwtVerify(headers["x-galileo-jwt"], secret);
+
+      if (Cl.payload.v !== q) {
+        return ["invalid v"];
+      }
+
+      if (page < 0 || page > 100) {
+        return [];
+      }
+
+      set.headers["content-type"] = "application/json";
+      set.headers["cache-control"] = "public, max-age=300";
+
+      const results = isImages
+        ? await searchImages(q, page)
+        : isNews
+          ? await searchNews(q, page)
+          : await searchMixed(q, page);
+
+      if (results?.more_results_available) {
+        set.headers["x-galileo-upk"] = await sign(
+          {
+            q: q,
+            p: page + 1,
+            ...(isImages ? { t: "images" } : isNews ? { t: "news" } : {}),
+          },
+          "2h",
+        );
+      }
+
+      return results;
+    },
+    {
+      body: t.String(),
+    },
+  )
+  .get("/s/:file", ({ set, params }) => {
+    if (params.file.includes("/") || params.file.includes("..")) return "no";
+
+    set.headers["cache-control"] = "public, max-age=5184000";
+    return Bun.file(`./public/assets/${params.file}`);
+  })
+  .listen(process.env.PORT || 3000, () => {
+    console.log(
+      `app is running on http://localhost:${process.env.PORT || 3000}`,
+    );
+  });

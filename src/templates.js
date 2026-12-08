@@ -1,75 +1,111 @@
-import { env } from "cloudflare:workers";
+import { transform } from "lightningcss";
+import { minify } from "terser";
 
-let cssCache,
-	webCache,
-	webJsCache,
-	imagesCache,
-	imagesJsCache,
-	newsCache,
-	newsJsCache;
-
-async function readAsset(path) {
-	let resp = await env.ASSETS.fetch(
-		new Request(`https://assets${path}`),
-	);
-	if (resp.status >= 300 && resp.status < 400) {
-		const location = resp.headers.get("location");
-		if (location) {
-			resp = await env.ASSETS.fetch(
-				new Request(new URL(location, `https://assets${path}`)),
-			);
-		}
-	}
-	return resp.text();
-}
+let cssTemplate,
+  searchTemplate,
+  searchJavaScript,
+  imagesTemplate,
+  imagesJavaScript,
+  newsTemplate,
+  newsJavaScript;
 
 export const css = async () => {
-	if (cssCache) return cssCache;
-	cssCache = await readAsset("/search.css");
-	return cssCache;
+  if (process.env.NODE_END !== "development" && cssTemplate) return cssTemplate;
+
+  const css = transform({
+    filename: "style.css",
+    code: Buffer.from(await Bun.file("./public/search.css").text()),
+    minify: true,
+    sourceMap: false,
+  }).code;
+
+  cssTemplate = css.toString();
+  return cssTemplate;
 };
 
 export const web = async () => {
-	if (webCache) return webCache;
-	webCache = (await readAsset("/web/index.html")).replace(
-		"/**css**/",
-		await css(),
-	);
-	return webCache;
+  if (process.env.NODE_END !== "development" && searchTemplate)
+    return searchTemplate;
+
+  const code = (await Bun.file("./public/web/index.html").text()).replace(
+    "/**css**/",
+    await css(),
+  );
+
+  searchTemplate = code;
+  return code;
 };
 
 export const webJs = async () => {
-	if (webJsCache) return webJsCache;
-	webJsCache = await readAsset("/web/index.js");
-	return webJsCache;
+  if (process.env.NODE_END !== "development" && searchJavaScript)
+    return searchJavaScript;
+
+  const { code } = await minify(
+    await Bun.file("./public/web/index.js").text(),
+    {
+      sourceMap: false,
+      mangle: true,
+    },
+  );
+
+  searchJavaScript = code;
+  return code;
 };
 
 export const images = async () => {
-	if (imagesCache) return imagesCache;
-	imagesCache = (await readAsset("/images/index.html")).replace(
-		"/**css**/",
-		await css(),
-	);
-	return imagesCache;
+  if (process.env.NODE_END !== "development" && imagesTemplate)
+    return imagesTemplate;
+
+  const code = (await Bun.file("./public/images/index.html").text()).replace(
+    "/**css**/",
+    await css(),
+  );
+
+  imagesTemplate = code;
+  return code;
 };
 
 export const imagesJs = async () => {
-	if (imagesJsCache) return imagesJsCache;
-	imagesJsCache = await readAsset("/images/index.js");
-	return imagesJsCache;
+  if (process.env.NODE_END !== "development" && imagesJavaScript)
+    return imagesJavaScript;
+
+  const { code } = await minify(
+    await Bun.file("./public/images/index.js").text(),
+    {
+      sourceMap: false,
+      mangle: true,
+    },
+  );
+
+  imagesJavaScript = code;
+  return code;
 };
 
 export const news = async () => {
-	if (newsCache) return newsCache;
-	newsCache = (await readAsset("/news/index.html")).replace(
-		"/**css**/",
-		await css(),
-	);
-	return newsCache;
+  if (process.env.NODE_END !== "development" && newsTemplate)
+    return newsTemplate;
+
+  const code = (await Bun.file("./public/news/index.html").text()).replace(
+    "/**css**/",
+    await css(),
+  );
+
+  newsTemplate = code;
+  return code;
 };
 
 export const newsJs = async () => {
-	if (newsJsCache) return newsJsCache;
-	newsJsCache = await readAsset("/news/index.js");
-	return newsJsCache;
+  if (process.env.NODE_END !== "development" && newsJavaScript)
+    return newsJavaScript;
+
+  const { code } = await minify(
+    await Bun.file("./public/news/index.js").text(),
+    {
+      sourceMap: false,
+      mangle: true,
+    },
+  );
+
+  newsJavaScript = code;
+  return code;
 };
